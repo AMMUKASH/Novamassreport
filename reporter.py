@@ -4,18 +4,43 @@ import re
 from pyrogram import Client
 from pyrogram.errors import FloodWait, RPCError, UserAlreadyParticipant
 from pyrogram.raw import functions
-from pyrogram.types import Message
-from config import API_HASH, API_ID, MAX_CONCURRENT_ACCOUNTS, REPORTS_PER_ACCOUNT
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from config import (
+    API_HASH,
+    API_ID,
+    LONG_PAUSE_EVERY,
+    LONG_PAUSE_MAX,
+    LONG_PAUSE_MIN,
+    MAX_CONCURRENT_ACCOUNTS,
+    MAX_REPORT_DELAY,
+    MIN_REPORT_DELAY,
+    REPORTS_PER_ACCOUNT,
+)
 from database import load_sessions
 from reasons import get_report_reason
 from typography import esc, q, sc
+
+active_batches: dict[str, asyncio.Event] = {}
+
+
+def _batch_cancel_keyboard(batch_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(sc("cancel batch"), callback_data=f"batch_cancel:{batch_id}")]]
+    )
+
+
+def cancel_active_batch(batch_id: str) -> bool:
+    ev = active_batches.get(batch_id)
+    if not ev:
+        return False
+    ev.set()
+    return True
 
 
 def parse_target_chat(raw_target: str) -> dict:
     """Parse @username, public t.me/<user>, private t.me/c/<id>, or invite link."""
     t = raw_target.strip()
 
-    # Private supergroup link: https://t.me/c/1234567890 or https://t.me/c/1234567890/55
     priv_match = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/c/(\d+)(?:/(\d+))?/?$", t)
     if priv_match:
         raw_id = priv_match.group(1)
@@ -23,7 +48,6 @@ def parse_target_chat(raw_target: str) -> dict:
         peer_id = int(f"-100{raw_id}")
         return {"kind": "peer", "peer_id": peer_id, "msg_id": msg_id}
 
-    # Invite link: https://t.me/+Hash or https://t.me/joinchat/Hash
     inv_match = re.match(
         r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)/?$",
         t,
@@ -31,7 +55,6 @@ def parse_target_chat(raw_target: str) -> dict:
     if inv_match:
         return {"kind": "invite", "hash": inv_match.group(1), "msg_id": None}
 
-    # Public username or public message link: https://t.me/username/55 or @username
     pub_match = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)(?:/(\d+))?/?$", t)
     if pub_match:
         uname = pub_match.group(1)
@@ -42,10 +65,7 @@ def parse_target_chat(raw_target: str) -> dict:
 
 
 def parse_message_links(raw_text: str, default_chat: dict) -> list[dict]:
-    """
-    Parse multiple message links (one per line, space, or comma separated).
-    Returns list of {"peer_ref": ..., "msg_id": int | None}.
-    """
+    """Parse multiple message links (one per line, space, or comma separated)."""
     cleaned = raw_text.strip()
     if not cleaned or cleaned == "-":
         return [{"chat": default_chat, "msg_id": default_chat.get("msg_id")}]
@@ -58,7 +78,6 @@ def parse_message_links(raw_text: str, default_chat: dict) -> list[dict]:
         if not tok:
             continue
 
-        # Direct message ID if user typed numbers
         if tok.isdigit():
             items.append({"chat": default_chat, "msg_id": int(tok)})
             continue
@@ -79,9 +98,11 @@ async def _resolve_chat_peer(app: Client, chat_info: dict):
             res = await app.invoke(functions.messages.ImportChatInvite(hash=invite_hash))
             if getattr(res, "chats", None):
                 chat = res.chats[0]
-                return await app.resolve_peer(
-                    int(f"-100{chat.id}") if getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False) else -chat.id
+                is_super = bool(
+                    getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)
                 )
+                peer_id = int(f"-100{chat.id}") if is_super else -int(chat.id)
+                return await app.resolve_peer(peer_id)
         except UserAlreadyParticipant:
             pass
         except RPCError:
@@ -90,11 +111,31 @@ async def _resolve_chat_peer(app: Client, chat_info: dict):
     return await app.resolve_peer(chat_info["username"])
 
 
-async def _safe_edit(msg: Message, text: str) -> None:
+async def _safe_edit(
+    msg: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
     try:
-        await msg.edit_text(text)
+        if reply_markup is not None:
+            await msg.edit_text(text, reply_markup=reply_markup)
+        else:
+            await msg.edit_text(text)
     except Exception:
         pass
+
+
+async def _sleep_cancellable(seconds: float, cancel_event: asyncio.Event) -> bool:
+    """Sleep in small chunks so batch cancellation responds quickly. Returns True if cancelled."""
+    remaining = max(0.0, float(seconds))
+    step = 0.5
+    while remaining > 0:
+        if cancel_event.is_set():
+            return True
+        chunk = min(step, remaining)
+        await asyncio.sleep(chunk)
+        remaining -= chunk
+    return cancel_event.is_set()
 
 
 async def _run_single_account(
@@ -109,7 +150,12 @@ async def _run_single_account(
     status_msg: Message,
     tracker: dict,
     edit_lock: asyncio.Lock,
+    cancel_event: asyncio.Event,
+    batch_id: str,
 ) -> None:
+    if cancel_event.is_set():
+        return
+
     session_str = acc.get("session_string")
     if not session_str:
         async with edit_lock:
@@ -127,14 +173,17 @@ async def _run_single_account(
     acc_label = str(acc.get("user_id") or acc.get("phone") or f"acc#{acc_index}")
     sent_for_acc = 0
     reason_obj = get_report_reason(reason_key)
+    kb = _batch_cancel_keyboard(batch_id)
 
     try:
         await app.start()
         me = await app.get_me()
         acc_label = str(me.id)
 
-        # Har message item ke liye REPORTS_PER_ACCOUNT reports bhejein
         for item in msg_items:
+            if cancel_event.is_set():
+                break
+
             peer = await _resolve_chat_peer(app, item["chat"])
             if peer is None:
                 async with edit_lock:
@@ -145,6 +194,9 @@ async def _run_single_account(
             msg_id = item.get("msg_id")
             attempt = 1
             while attempt <= REPORTS_PER_ACCOUNT:
+                if cancel_event.is_set():
+                    break
+
                 try:
                     if msg_id is not None:
                         await app.invoke(
@@ -172,7 +224,7 @@ async def _run_single_account(
                             f"acc {acc_index}/{total_accounts} ({acc_label}) "
                             f"msg={msg_id or 'peer'} -> {sent_for_acc}"
                         )
-                        if tracker["total_sent"] % 5 == 0:
+                        if tracker["total_sent"] % 5 == 0 or tracker["total_sent"] == tracker["grand_target"]:
                             should_update = True
                             snapshot = (
                                 f"{q(sc('target') + ': ' + esc(target_label))}\n"
@@ -181,11 +233,24 @@ async def _run_single_account(
                                 f"{q(sc('latest') + ': ' + esc(tracker['last_info']))}"
                             )
 
-                    if should_update:
-                        await _safe_edit(status_msg, snapshot)
+                    if should_update and not cancel_event.is_set():
+                        await _safe_edit(status_msg, snapshot, reply_markup=kb)
 
                     attempt += 1
-                    await asyncio.sleep(random.uniform(2.5, 6.0))
+                    if attempt <= REPORTS_PER_ACCOUNT and not cancel_event.is_set():
+                        if LONG_PAUSE_EVERY > 0 and sent_for_acc % LONG_PAUSE_EVERY == 0:
+                            pause_sec = random.uniform(LONG_PAUSE_MIN, LONG_PAUSE_MAX)
+                            async with edit_lock:
+                                tracker["last_info"] = (
+                                    f"acc {acc_index} ({acc_label}) slow pause {pause_sec:.1f}s"
+                                )
+                            if await _sleep_cancellable(pause_sec, cancel_event):
+                                break
+                        else:
+                            low = min(MIN_REPORT_DELAY, MAX_REPORT_DELAY)
+                            high = max(MIN_REPORT_DELAY, MAX_REPORT_DELAY)
+                            if await _sleep_cancellable(random.uniform(low, high), cancel_event):
+                                break
 
                 except FloodWait as e:
                     wait_sec = min(int(e.value), 60)
@@ -198,22 +263,30 @@ async def _run_single_account(
                             f"{q(sc('total reports sent') + ': ' + str(tracker['total_sent']) + ' / ' + str(tracker['grand_target']))}\n"
                             f"{q(sc('status') + ': ' + esc(tracker['last_info']))}"
                         )
-                    await _safe_edit(status_msg, snapshot)
-                    await asyncio.sleep(wait_sec)
+                    if not cancel_event.is_set():
+                        await _safe_edit(status_msg, snapshot, reply_markup=kb)
+                    if await _sleep_cancellable(wait_sec, cancel_event):
+                        break
 
                 except RPCError as e:
                     async with edit_lock:
                         tracker["total_errors"] += 1
                         tracker["last_info"] = f"acc {acc_index} rpc {e.NAME or e.CODE}"
                     attempt += 1
-                    await asyncio.sleep(random.uniform(2.5, 5.0))
+                    if await _sleep_cancellable(random.uniform(3.0, 6.0), cancel_event):
+                        break
 
                 except Exception as e:
                     async with edit_lock:
                         tracker["total_errors"] += 1
                         tracker["last_info"] = f"acc {acc_index} err {type(e).__name__}"
                     attempt += 1
-                    await asyncio.sleep(random.uniform(2.5, 5.0))
+                    if await _sleep_cancellable(random.uniform(3.0, 6.0), cancel_event):
+                        break
+
+            if not cancel_event.is_set() and item is not msg_items[-1]:
+                if await _sleep_cancellable(random.uniform(10.0, 20.0), cancel_event):
+                    break
 
     except Exception as e:
         async with edit_lock:
@@ -235,6 +308,10 @@ async def start_report_batch(
     reason_label: str,
     report_text: str,
 ) -> None:
+    batch_id = f"b_{message.chat.id}_{message.id}_{random.randint(1000, 9999)}"
+    cancel_event = asyncio.Event()
+    active_batches[batch_id] = cancel_event
+
     try:
         sessions = load_sessions()
         if not sessions:
@@ -243,13 +320,15 @@ async def start_report_batch(
 
         total_accounts = len(sessions)
         grand_target = total_accounts * len(msg_items) * REPORTS_PER_ACCOUNT
+        kb = _batch_cancel_keyboard(batch_id)
 
         status_msg = await message.reply_text(
             f"{q(sc('target') + ': ' + esc(target_label))}\n"
             f"{q(sc('links / items') + ': ' + str(len(msg_items)))}\n"
             f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
             f"{q(sc('text') + ': ' + esc(report_text if report_text else 'none'))}\n"
-            f"{q(sc('total reports sent') + ': 0 / ' + str(grand_target))}"
+            f"{q(sc('total reports sent') + ': 0 / ' + str(grand_target))}",
+            reply_markup=kb,
         )
 
         tracker = {
@@ -262,7 +341,11 @@ async def start_report_batch(
         sem = asyncio.Semaphore(max(1, MAX_CONCURRENT_ACCOUNTS))
 
         async def _guarded(idx: int, account: dict):
+            if cancel_event.is_set():
+                return
             async with sem:
+                if cancel_event.is_set():
+                    return
                 await _run_single_account(
                     acc_index=idx,
                     total_accounts=total_accounts,
@@ -275,6 +358,8 @@ async def start_report_batch(
                     status_msg=status_msg,
                     tracker=tracker,
                     edit_lock=edit_lock,
+                    cancel_event=cancel_event,
+                    batch_id=batch_id,
                 )
 
         tasks = [
@@ -283,17 +368,21 @@ async def start_report_batch(
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
 
+        final_title = "batch cancelled" if cancel_event.is_set() else "finished"
         await _safe_edit(
             status_msg,
-            f"{q(sc('finished'))}\n"
+            f"{q(sc(final_title))}\n"
             f"{q(sc('target') + ': ' + esc(target_label))}\n"
             f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
             f"{q(sc('total reports sent') + ': ' + str(tracker['total_sent']) + ' / ' + str(grand_target))}\n"
             f"{q(sc('errors / floods') + ': ' + str(tracker['total_errors']))}\n"
             f"{q(sc('all accounts preserved in database.'))}",
+            reply_markup=InlineKeyboardMarkup([]),
         )
     except Exception as e:
         try:
             await message.reply_text(q(sc("batch error") + f": {esc(type(e).__name__)}"))
         except Exception:
             pass
+    finally:
+        active_batches.pop(batch_id, None)
