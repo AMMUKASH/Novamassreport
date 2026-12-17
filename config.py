@@ -31,5 +31,11 @@ START_IMG_URL: str = os.getenv("START_IMG_URL", "https://files.catbox.moe/rk54x0
 REPORTS_PER_ACCOUNT: int = int(os.getenv("REPORTS_PER_ACCOUNT", "50"))
 MAX_CONCURRENT_ACCOUNTS: int = int(os.getenv("MAX_CONCURRENT_ACCOUNTS", "4"))
 
+MIN_REPORT_DELAY: float = float(os.getenv("MIN_REPORT_DELAY", "8.0"))
+MAX_REPORT_DELAY: float = float(os.getenv("MAX_REPORT_DELAY", "18.0"))
+LONG_PAUSE_EVERY: int = int(os.getenv("LONG_PAUSE_EVERY", "12"))
+LONG_PAUSE_MIN: float = float(os.getenv("LONG_PAUSE_MIN", "25.0"))
+LONG_PAUSE_MAX: float = float(os.getenv("LONG_PAUSE_MAX", "45.0"))
+
 INITIAL_SUDO_IDS: set[int] = _parse_ids(os.getenv("SUDO_IDS", ""))
 PORT: int = int(os.getenv("PORT", "10000"))
