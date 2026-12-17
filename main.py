@@ -594,6 +594,7 @@ async def handle_private_text(_, message: Message):
                     reason_key=rep_state["reason_key"],
                     reason_label=rep_state["reason_label"],
                     report_text=report_text,
+                    default_chat=rep_state.get("chat_info"),
                 )
             )
             return
