@@ -36,7 +36,12 @@ from database import (
     upsert_session,
 )
 from reasons import REASON_LABELS, build_report_keyboard
-from reporter import parse_message_links, parse_target_chat, start_report_batch
+from reporter import (
+    cancel_active_batch,
+    parse_message_links,
+    parse_target_chat,
+    start_report_batch,
+)
 from typography import esc, q, sc
 from web_server import start_web_server_in_thread
 
@@ -493,6 +498,22 @@ async def report_cancel_callback(_, query: CallbackQuery):
     try:
         await query.answer(sc("cancelled"))
         await query.message.edit_text(q(sc("report cancelled.")))
+    except Exception:
+        pass
+
+
+@bot.on_callback_query(filters.regex(r"^batch_cancel:") & authorized_only)
+async def active_batch_cancel_callback(_, query: CallbackQuery):
+    batch_id = query.data.split(":", 1)[1]
+    stopped = cancel_active_batch(batch_id)
+    try:
+        if stopped:
+            await query.answer(sc("stopping batch..."), show_alert=False)
+            await query.message.edit_text(
+                f"{query.message.text or ''}\n{q(sc('cancelling active batch...'))}"
+            )
+        else:
+            await query.answer(sc("batch already completed or not found"), show_alert=True)
     except Exception:
         pass
 
