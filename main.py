@@ -36,7 +36,7 @@ from database import (
     upsert_session,
 )
 from reasons import REASON_LABELS, build_report_keyboard
-from reporter import start_report_batch
+from reporter import parse_message_links, parse_target_chat, start_report_batch
 from typography import esc, q, sc
 from web_server import start_web_server_in_thread
 
@@ -122,7 +122,10 @@ def build_accounts_keyboard(sessions: list[dict]) -> InlineKeyboardMarkup:
     for idx, acc in enumerate(sessions, start=1):
         key = f"acc_{idx}_{abs(hash(str(acc.get('user_id') or acc.get('phone') or idx))) % 100000}"
         account_sessions_cache[key] = acc
-        label = f"{idx}. {acc.get('first_name') or 'account'} ({acc.get('user_id') or acc.get('phone') or 'n/a'})"
+        label = (
+            f"{idx}. {acc.get('first_name') or 'account'} "
+            f"({acc.get('user_id') or acc.get('phone') or 'n/a'})"
+        )
         rows.append([InlineKeyboardButton(sc(label), callback_data=f"acc_view:{key}")])
     rows.append([InlineKeyboardButton(sc("back"), callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
@@ -136,7 +139,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('/login - ' + sc('login account & save session'))}\n"
             f"{q('/update_all - ' + sc('refresh all accounts in db'))}\n"
             f"{q('/accounts - ' + sc('view all account buttons & details'))}\n"
-            f"{q('/report @target - ' + sc('choose reason button & report text'))}\n"
+            f"{q('/report <link/@target> - ' + sc('choose reason, links & text'))}\n"
             f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
             f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
             f"{q('/sudolist - ' + sc('view sudo users'))}"
@@ -151,11 +154,11 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
         ),
         "report": (
             f"{q(sc('how to report guide'))}\n"
-            f"{q('1. ' + sc('send /report @username or link'))}\n"
-            f"{q('2. ' + sc('tap any of the 11 report buttons'))}\n"
-            f"{q('3. ' + sc('send report text (or - for empty)'))}\n"
-            f"{q('4. ' + sc('each account sends ') + str(REPORTS_PER_ACCOUNT) + sc(' reports'))}\n"
-            f"{q('5. ' + sc('live sent counter updates automatically'))}"
+            f"{q('1. ' + sc('send /report with group/channel link or @username'))}\n"
+            f"{q('2. ' + sc('tap any reason button (or cancel)'))}\n"
+            f"{q('3. ' + sc('send one or more message links (or - for peer)'))}\n"
+            f"{q('4. ' + sc('send report text (or - for empty)'))}\n"
+            f"{q('5. ' + sc('each account sends ') + str(REPORTS_PER_ACCOUNT) + sc(' reports per item'))}"
         ),
         "accounts": (
             f"{q(sc('accounts & update guide'))}\n"
@@ -175,7 +178,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('/login')}\n"
             f"{q('/update_all')}\n"
             f"{q('/accounts')}\n"
-            f"{q('/report @target')}\n"
+            f"{q('/report <link/@target>')}\n"
             f"{q('/addsudo <user_id>')}\n"
             f"{q('/delsudo <user_id>')}\n"
             f"{q('/sudolist')}"
@@ -356,7 +359,7 @@ async def login_cmd(_, message: Message):
 async def report_cmd(_, message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.reply_text(q(sc("usage: /report @target_username")))
+        await message.reply_text(q(sc("usage: /report <group_link_or_@username>")))
         return
 
     sessions = load_sessions()
@@ -364,13 +367,18 @@ async def report_cmd(_, message: Message):
         await message.reply_text(q(sc("no accounts saved yet. use /login")))
         return
 
-    target = parts[1].strip()
+    target_label = parts[1].strip()
+    chat_info = parse_target_chat(target_label)
     uid = message.from_user.id
-    pending_reports[uid] = {"target": target, "awaiting_report_text": False}
+    pending_reports[uid] = {
+        "target_label": target_label,
+        "chat_info": chat_info,
+        "step": "choosing_reason",
+    }
 
     await message.reply_text(
-        f"{q(sc('target') + ': ' + esc(target))}\n"
-        f"{q(sc('what is wrong with this target?'))}",
+        f"{q(sc('target') + ': ' + esc(target_label))}\n"
+        f"{q(sc('choose report reason:'))}",
         reply_markup=build_report_keyboard(),
     )
 
@@ -495,7 +503,7 @@ async def report_reason_callback(_, query: CallbackQuery):
     rep_state = pending_reports.get(uid)
     if not rep_state:
         try:
-            await query.answer(sc("send /report @target first"), show_alert=True)
+            await query.answer(sc("send /report <group_link> first"), show_alert=True)
         except Exception:
             pass
         return
@@ -504,10 +512,11 @@ async def report_reason_callback(_, query: CallbackQuery):
     reason_label = REASON_LABELS.get(reason_key, "Other")
 
     pending_reports[uid] = {
-        "target": rep_state["target"],
+        "target_label": rep_state["target_label"],
+        "chat_info": rep_state["chat_info"],
         "reason_key": reason_key,
         "reason_label": reason_label,
-        "awaiting_report_text": True,
+        "step": "awaiting_msg_links",
     }
 
     try:
@@ -516,9 +525,9 @@ async def report_reason_callback(_, query: CallbackQuery):
         pass
 
     prompt_text = (
-        f"{q(sc('target') + ': ' + esc(rep_state['target']))}\n"
+        f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
         f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
-        f"{q(sc('send report text now (or - for empty)'))}"
+        f"{q(sc('send chat/message links (one or many, or - for peer)'))}"
     )
     try:
         await query.message.edit_text(prompt_text)
@@ -541,19 +550,32 @@ async def handle_private_text(_, message: Message):
         return
 
     rep_state = pending_reports.get(uid)
-    if rep_state and rep_state.get("awaiting_report_text"):
-        pending_reports.pop(uid, None)
-        report_text = "" if text == "-" else text
-        asyncio.create_task(
-            start_report_batch(
-                message=message,
-                target=rep_state["target"],
-                reason_key=rep_state["reason_key"],
-                reason_label=rep_state["reason_label"],
-                report_text=report_text,
+    if rep_state:
+        step = rep_state.get("step")
+        if step == "awaiting_msg_links":
+            msg_items = parse_message_links(text, rep_state["chat_info"])
+            rep_state["msg_items"] = msg_items
+            rep_state["step"] = "awaiting_report_text"
+            await message.reply_text(
+                f"{q(sc('links saved') + ': ' + str(len(msg_items)))}\n"
+                f"{q(sc('send report text now (or - for empty)'))}"
             )
-        )
-        return
+            return
+
+        if step == "awaiting_report_text":
+            pending_reports.pop(uid, None)
+            report_text = "" if text == "-" else text
+            asyncio.create_task(
+                start_report_batch(
+                    message=message,
+                    target_label=rep_state["target_label"],
+                    msg_items=rep_state["msg_items"],
+                    reason_key=rep_state["reason_key"],
+                    reason_label=rep_state["reason_label"],
+                    report_text=report_text,
+                )
+            )
+            return
 
     state = pending_logins.get(uid)
     if not state:
