@@ -481,7 +481,8 @@ async def account_detail_callback(_, query: CallbackQuery):
         f"{q(sc('user id') + ': ' + uid_val)}\n"
         f"{q(sc('number') + ': ' + phone_val)}\n"
         f"{q(sc('password') + ': ' + pwd_val)}\n"
-        f"{q(sc('session string') + ':\n' + sess_val)}"
+        f"{q(sc('session string') + ':')}\n"
+        f"{q(sess_val)}"
     )
 
     back_kb = InlineKeyboardMarkup(
