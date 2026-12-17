@@ -1,0 +1,687 @@
+import asyncio
+import random
+import time
+from pyrogram import Client, filters
+from pyrogram.errors import (
+    FloodWait,
+    PhoneCodeExpired,
+    PhoneCodeInvalid,
+    RPCError,
+    SessionPasswordNeeded,
+)
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from config import (
+    API_HASH,
+    API_ID,
+    BOT_TOKEN,
+    BOT_USERNAME,
+    OWNER_ID,
+    OWNER_USERNAME,
+    REPORTS_PER_ACCOUNT,
+    START_IMG_URL,
+)
+from database import (
+    add_sudo,
+    get_sudo_ids,
+    is_authorized,
+    is_owner,
+    load_sessions,
+    remove_sudo,
+    replace_all_sessions,
+    upsert_session,
+)
+from reasons import REASON_LABELS, build_report_keyboard
+from reporter import start_report_batch
+from typography import esc, q, sc
+from web_server import start_web_server_in_thread
+
+pending_logins: dict[int, dict] = {}
+pending_reports: dict[int, dict] = {}
+account_sessions_cache: dict[str, dict] = {}
+
+
+def auth_filter(_, __, update) -> bool:
+    user = getattr(update, "from_user", None)
+    return is_authorized(user.id if user else None)
+
+
+def owner_filter(_, __, update) -> bool:
+    user = getattr(update, "from_user", None)
+    return is_owner(user.id if user else None)
+
+
+authorized_only = filters.create(auth_filter)
+owner_only = filters.create(owner_filter)
+
+bot = Client(
+    name="novamss_controller_bot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    in_memory=True,
+)
+
+
+def main_menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(sc("help & commands"), callback_data="menu:help"),
+            InlineKeyboardButton(sc("accounts"), callback_data="menu:accounts"),
+        ],
+        [
+            InlineKeyboardButton(sc("login account"), callback_data="menu:login"),
+            InlineKeyboardButton(sc("update all"), callback_data="menu:update_all"),
+        ],
+    ]
+    if is_owner(user_id):
+        rows.append([InlineKeyboardButton(sc("sudo list"), callback_data="menu:sudo_list")])
+    rows.append([InlineKeyboardButton(sc("owner"), url="https://t.me/CoderNova")])
+    return InlineKeyboardMarkup(rows)
+
+
+def help_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(sc("how to login"), callback_data="help:login"),
+                InlineKeyboardButton(sc("how to report"), callback_data="help:report"),
+            ],
+            [
+                InlineKeyboardButton(sc("accounts & update"), callback_data="help:accounts"),
+                InlineKeyboardButton(sc("sudo & owner"), callback_data="help:sudo"),
+            ],
+            [
+                InlineKeyboardButton(sc("all commands"), callback_data="help:commands"),
+                InlineKeyboardButton(sc("back"), callback_data="menu:home"),
+            ],
+        ]
+    )
+
+
+def build_start_caption(user_id: int) -> str:
+    sessions = load_sessions()
+    sudos = get_sudo_ids()
+    role = "owner" if is_owner(user_id) else "sudo"
+    return (
+        f"{q(sc('welcome to ') + esc(BOT_USERNAME))}\n"
+        f"{q(sc('owner') + ': ' + esc(OWNER_USERNAME) + ' (' + str(OWNER_ID) + ')')}\n"
+        f"{q(sc('your access') + ': ' + sc(role))}\n"
+        f"{q(sc('saved accounts') + ': ' + str(len(sessions)) + ' | ' + sc('sudo users') + ': ' + str(len(sudos)))}\n"
+        f"{q(sc('reports per account') + ': ' + str(REPORTS_PER_ACCOUNT))}"
+    )
+
+
+def build_accounts_keyboard(sessions: list[dict]) -> InlineKeyboardMarkup:
+    account_sessions_cache.clear()
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, acc in enumerate(sessions, start=1):
+        key = f"acc_{idx}_{abs(hash(str(acc.get('user_id') or acc.get('phone') or idx))) % 100000}"
+        account_sessions_cache[key] = acc
+        label = f"{idx}. {acc.get('first_name') or 'account'} ({acc.get('user_id') or acc.get('phone') or 'n/a'})"
+        rows.append([InlineKeyboardButton(sc(label), callback_data=f"acc_view:{key}")])
+    rows.append([InlineKeyboardButton(sc("back"), callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_help_section(target_msg: Message, section: str, edit: bool = False) -> None:
+    texts = {
+        "main": (
+            f"{q(sc('help & command guide'))}\n"
+            f"{q('/start - ' + sc('start bot & show panel'))}\n"
+            f"{q('/login - ' + sc('login account & save session'))}\n"
+            f"{q('/update_all - ' + sc('refresh all accounts in db'))}\n"
+            f"{q('/accounts - ' + sc('view all account buttons & details'))}\n"
+            f"{q('/report @target - ' + sc('choose reason button & report text'))}\n"
+            f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
+            f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
+            f"{q('/sudolist - ' + sc('view sudo users'))}"
+        ),
+        "login": (
+            f"{q(sc('how to login guide'))}\n"
+            f"{q('1. ' + sc('send /login or tap login account'))}\n"
+            f"{q('2. ' + sc('enter phone number with country code'))}\n"
+            f"{q('3. ' + sc('enter otp code (e.g. 1 2 3 4 5)'))}\n"
+            f"{q('4. ' + sc('if 2fa enabled, enter password'))}\n"
+            f"{q('5. ' + sc('session & details save in mongodb'))}"
+        ),
+        "report": (
+            f"{q(sc('how to report guide'))}\n"
+            f"{q('1. ' + sc('send /report @username or link'))}\n"
+            f"{q('2. ' + sc('tap any of the 11 report buttons'))}\n"
+            f"{q('3. ' + sc('send report text (or - for empty)'))}\n"
+            f"{q('4. ' + sc('each account sends ') + str(REPORTS_PER_ACCOUNT) + sc(' reports'))}\n"
+            f"{q('5. ' + sc('live sent counter updates automatically'))}"
+        ),
+        "accounts": (
+            f"{q(sc('accounts & update guide'))}\n"
+            f"{q(sc('tap /accounts to see every saved account button'))}\n"
+            f"{q(sc('tap an account button to view name, username, user id, phone, password & session string'))}\n"
+            f"{q(sc('use /update_all to refresh profile & session without removing any account'))}"
+        ),
+        "sudo": (
+            f"{q(sc('owner & sudo guide'))}\n"
+            f"{q(sc('only owner can access bot by default'))}\n"
+            f"{q(sc('owner can add or remove sudo ids with /addsudo and /delsudo'))}\n"
+            f"{q(sc('sudo users can run login, update_all, accounts & report'))}"
+        ),
+        "commands": (
+            f"{q(sc('all bot commands'))}\n"
+            f"{q('/start')}\n"
+            f"{q('/login')}\n"
+            f"{q('/update_all')}\n"
+            f"{q('/accounts')}\n"
+            f"{q('/report @target')}\n"
+            f"{q('/addsudo <user_id>')}\n"
+            f"{q('/delsudo <user_id>')}\n"
+            f"{q('/sudolist')}"
+        ),
+    }
+    text = texts.get(section, texts["main"])
+    if edit:
+        try:
+            await target_msg.edit_text(text, reply_markup=help_menu_keyboard())
+            return
+        except Exception:
+            pass
+    await target_msg.reply_text(text, reply_markup=help_menu_keyboard())
+
+
+@bot.on_message(filters.command("start") & authorized_only)
+async def start_cmd(_, message: Message):
+    uid = message.from_user.id
+    caption = build_start_caption(uid)
+    kb = main_menu_keyboard(uid)
+    try:
+        await message.reply_photo(photo=START_IMG_URL, caption=caption, reply_markup=kb)
+    except Exception:
+        await message.reply_text(caption, reply_markup=kb)
+
+
+@bot.on_message(filters.command("help") & authorized_only)
+async def help_cmd(_, message: Message):
+    await _send_help_section(message, "main", edit=False)
+
+
+@bot.on_message(filters.command("addsudo") & owner_only)
+async def addsudo_cmd(_, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.reply_text(q(sc("usage: /addsudo <user_id>")))
+        return
+    target_uid = int(parts[1].strip())
+    if add_sudo(target_uid):
+        await message.reply_text(q(sc("added to sudo") + f": {target_uid}"))
+    else:
+        await message.reply_text(q(sc("failed to add sudo user.")))
+
+
+@bot.on_message(filters.command("delsudo") & owner_only)
+async def delsudo_cmd(_, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.reply_text(q(sc("usage: /delsudo <user_id>")))
+        return
+    target_uid = int(parts[1].strip())
+    if target_uid == OWNER_ID:
+        await message.reply_text(q(sc("owner cannot be removed.")))
+        return
+    if remove_sudo(target_uid):
+        await message.reply_text(q(sc("removed from sudo") + f": {target_uid}"))
+    else:
+        await message.reply_text(q(sc("failed to remove sudo user.")))
+
+
+@bot.on_message(filters.command("sudolist") & authorized_only)
+async def sudolist_cmd(_, message: Message):
+    sudos = sorted(get_sudo_ids())
+    if not sudos:
+        await message.reply_text(q(sc("no sudo users added yet.")))
+        return
+    lines = "\n".join(q(f"{i+1}. {uid}") for i, uid in enumerate(sudos))
+    await message.reply_text(f"{q(sc('sudo users list'))}\n{lines}")
+
+
+@bot.on_message(filters.command("accounts") & authorized_only)
+async def accounts_cmd(_, message: Message):
+    sessions = load_sessions()
+    if not sessions:
+        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        return
+    await message.reply_text(
+        f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
+        f"{q(sc('tap an account button to view details'))}",
+        reply_markup=build_accounts_keyboard(sessions),
+    )
+
+
+@bot.on_message(filters.command("update_all") & authorized_only)
+async def update_all_cmd(_, message: Message):
+    sessions = load_sessions()
+    if not sessions:
+        await message.reply_text(q(sc("no accounts saved to update.")))
+        return
+
+    status = await message.reply_text(
+        q(sc("updating all accounts") + f"... 0 / {len(sessions)}")
+    )
+
+    updated_list: list[dict] = []
+    ok_count = 0
+    issue_count = 0
+
+    for idx, acc in enumerate(sessions, start=1):
+        client = Client(
+            name=f"upd_{idx}_{random.randint(10000, 99999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=acc.get("session_string", ""),
+            in_memory=True,
+        )
+        try:
+            await client.start()
+            me = await client.get_me()
+            fresh_session = await client.export_session_string()
+            updated_list.append(
+                {
+                    **acc,
+                    "user_id": me.id,
+                    "first_name": me.first_name,
+                    "username": me.username,
+                    "session_string": fresh_session or acc.get("session_string"),
+                    "status": "active",
+                }
+            )
+            ok_count += 1
+        except FloodWait as e:
+            updated_list.append({**acc, "status": f"flood_{e.value}s"})
+            issue_count += 1
+        except Exception as e:
+            updated_list.append({**acc, "status": f"err_{type(e).__name__}"})
+            issue_count += 1
+        finally:
+            try:
+                if client.is_connected:
+                    await client.stop()
+            except Exception:
+                pass
+
+        if idx % 2 == 0 or idx == len(sessions):
+            try:
+                await status.edit_text(
+                    f"{q(sc('updating all accounts') + f'... {idx} / {len(sessions)}')}\n"
+                    f"{q(sc('updated') + f': {ok_count} | ' + sc('kept with issues') + f': {issue_count}')}"
+                )
+            except Exception:
+                pass
+
+    replace_all_sessions(updated_list)
+    try:
+        await status.edit_text(
+            f"{q(sc('update all complete'))}\n"
+            f"{q(sc('total accounts') + f': {len(updated_list)}')}\n"
+            f"{q(sc('updated') + f': {ok_count}')}\n"
+            f"{q(sc('kept with issues') + f': {issue_count}')}"
+        )
+    except Exception:
+        pass
+
+
+async def _begin_login(uid: int, reply_target: Message) -> None:
+    old = pending_logins.pop(uid, None)
+    if old and old.get("client"):
+        try:
+            if old["client"].is_connected:
+                await old["client"].disconnect()
+        except Exception:
+            pass
+
+    pending_logins[uid] = {"step": "awaiting_phone"}
+    await reply_target.reply_text(
+        f"{q(sc('send phone number with country code'))}\n"
+        f"{q(sc('example') + ': +919876543210')}"
+    )
+
+
+@bot.on_message(filters.command("login") & authorized_only)
+async def login_cmd(_, message: Message):
+    await _begin_login(message.from_user.id, message)
+
+
+@bot.on_message(filters.command("report") & authorized_only)
+async def report_cmd(_, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text(q(sc("usage: /report @target_username")))
+        return
+
+    sessions = load_sessions()
+    if not sessions:
+        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        return
+
+    target = parts[1].strip()
+    uid = message.from_user.id
+    pending_reports[uid] = {"target": target, "awaiting_report_text": False}
+
+    await message.reply_text(
+        f"{q(sc('target') + ': ' + esc(target))}\n"
+        f"{q(sc('what is wrong with this target?'))}",
+        reply_markup=build_report_keyboard(),
+    )
+
+
+@bot.on_callback_query(filters.regex(r"^menu:") & authorized_only)
+async def menu_callbacks(_, query: CallbackQuery):
+    uid = query.from_user.id
+    action = query.data.split(":", 1)[1]
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    if action == "home":
+        caption = build_start_caption(uid)
+        kb = main_menu_keyboard(uid)
+        try:
+            await query.message.edit_text(caption, reply_markup=kb)
+        except Exception:
+            await query.message.reply_text(caption, reply_markup=kb)
+
+    elif action == "help":
+        await _send_help_section(query.message, "main", edit=True)
+
+    elif action == "accounts":
+        sessions = load_sessions()
+        if not sessions:
+            await query.message.reply_text(q(sc("no accounts saved yet. use /login")))
+            return
+        text = (
+            f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
+            f"{q(sc('select an account button below'))}"
+        )
+        kb = build_accounts_keyboard(sessions)
+        try:
+            await query.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await query.message.reply_text(text, reply_markup=kb)
+
+    elif action == "login":
+        await _begin_login(uid, query.message)
+
+    elif action == "update_all":
+        await update_all_cmd(bot, query.message)
+
+    elif action == "sudo_list":
+        await sudolist_cmd(bot, query.message)
+
+
+@bot.on_callback_query(filters.regex(r"^help:") & authorized_only)
+async def help_section_callback(_, query: CallbackQuery):
+    section = query.data.split(":", 1)[1]
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    await _send_help_section(query.message, section, edit=True)
+
+
+@bot.on_callback_query(filters.regex(r"^acc_view:") & authorized_only)
+async def account_detail_callback(_, query: CallbackQuery):
+    key = query.data.split(":", 1)[1]
+    acc = account_sessions_cache.get(key)
+
+    if not acc:
+        try:
+            await query.answer(sc("refresh /accounts list"), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    name_val = esc(acc.get("first_name") or "none")
+    username_val = esc(f"@{acc['username']}" if acc.get("username") else "none")
+    uid_val = esc(acc.get("user_id") or "none")
+    phone_val = esc(acc.get("phone") or "none")
+    pwd_val = esc(acc.get("password") or "none")
+    sess_val = esc(acc.get("session_string") or "none")
+
+    detail_text = (
+        f"{q(sc('account details'))}\n"
+        f"{q(sc('name') + ': ' + name_val)}\n"
+        f"{q(sc('username') + ': ' + username_val)}\n"
+        f"{q(sc('user id') + ': ' + uid_val)}\n"
+        f"{q(sc('number') + ': ' + phone_val)}\n"
+        f"{q(sc('password') + ': ' + pwd_val)}\n"
+        f"{q(sc('session string') + ':\n' + sess_val)}"
+    )
+
+    back_kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(sc("back to accounts"), callback_data="menu:accounts")],
+            [InlineKeyboardButton(sc("home"), callback_data="menu:home")],
+        ]
+    )
+
+    try:
+        await query.message.edit_text(detail_text, reply_markup=back_kb)
+    except Exception:
+        await query.message.reply_text(detail_text, reply_markup=back_kb)
+
+
+@bot.on_callback_query(filters.regex(r"^rep_cancel$") & authorized_only)
+async def report_cancel_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    pending_reports.pop(uid, None)
+    try:
+        await query.answer(sc("cancelled"))
+        await query.message.edit_text(q(sc("report cancelled.")))
+    except Exception:
+        pass
+
+
+@bot.on_callback_query(filters.regex(r"^rep_reason:") & authorized_only)
+async def report_reason_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    rep_state = pending_reports.get(uid)
+    if not rep_state:
+        try:
+            await query.answer(sc("send /report @target first"), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    reason_key = query.data.split(":", 1)[1]
+    reason_label = REASON_LABELS.get(reason_key, "Other")
+
+    pending_reports[uid] = {
+        "target": rep_state["target"],
+        "reason_key": reason_key,
+        "reason_label": reason_label,
+        "awaiting_report_text": True,
+    }
+
+    try:
+        await query.answer(sc(f"selected: {reason_label}"))
+    except Exception:
+        pass
+
+    prompt_text = (
+        f"{q(sc('target') + ': ' + esc(rep_state['target']))}\n"
+        f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
+        f"{q(sc('send report text now (or - for empty)'))}"
+    )
+    try:
+        await query.message.edit_text(prompt_text)
+    except Exception:
+        await query.message.reply_text(prompt_text)
+
+
+@bot.on_message(
+    filters.private
+    & filters.text
+    & ~filters.command(
+        ["start", "help", "login", "update_all", "accounts", "report", "addsudo", "delsudo", "sudolist"]
+    )
+    & authorized_only
+)
+async def handle_private_text(_, message: Message):
+    uid = message.from_user.id
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    rep_state = pending_reports.get(uid)
+    if rep_state and rep_state.get("awaiting_report_text"):
+        pending_reports.pop(uid, None)
+        report_text = "" if text == "-" else text
+        asyncio.create_task(
+            start_report_batch(
+                message=message,
+                target=rep_state["target"],
+                reason_key=rep_state["reason_key"],
+                reason_label=rep_state["reason_label"],
+                report_text=report_text,
+            )
+        )
+        return
+
+    state = pending_logins.get(uid)
+    if not state:
+        return
+
+    step = state.get("step")
+
+    if step == "awaiting_phone":
+        client = Client(
+            name=f"login_{uid}_{random.randint(10000, 99999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            in_memory=True,
+        )
+        try:
+            await client.connect()
+            sent_code = await client.send_code(text)
+            state.update(
+                {
+                    "step": "awaiting_code",
+                    "client": client,
+                    "phone": text,
+                    "phone_code_hash": sent_code.phone_code_hash,
+                }
+            )
+            await message.reply_text(
+                f"{q(sc('otp sent. send otp with spaces (e.g. 1 2 3 4 5)'))}"
+            )
+        except RPCError as e:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
+            pending_logins.pop(uid, None)
+            await message.reply_text(q(sc("otp error") + f": {esc(e.NAME or e.CODE)}"))
+        except Exception as e:
+            pending_logins.pop(uid, None)
+            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+
+    elif step == "awaiting_code":
+        code = text.replace(" ", "").replace("-", "")
+        client: Client = state["client"]
+        phone = state["phone"]
+        phone_code_hash = state["phone_code_hash"]
+
+        try:
+            await client.sign_in(phone, phone_code_hash, code)
+            session_str = await client.export_session_string()
+            me = await client.get_me()
+            upsert_session(
+                {
+                    "user_id": me.id,
+                    "first_name": me.first_name,
+                    "username": me.username,
+                    "phone": phone,
+                    "password": None,
+                    "session_string": session_str,
+                    "status": "active",
+                }
+            )
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            pending_logins.pop(uid, None)
+            await message.reply_text(
+                f"{q(sc('login successful & saved'))}\n"
+                f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
+            )
+        except SessionPasswordNeeded:
+            state["step"] = "awaiting_password"
+            await message.reply_text(q(sc("2fa enabled. send your password:")))
+        except (PhoneCodeInvalid, PhoneCodeExpired) as e:
+            await message.reply_text(
+                q(sc("otp error") + f": {esc(e.NAME)}. " + sc("send again or /login"))
+            )
+        except RPCError as e:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
+            pending_logins.pop(uid, None)
+            await message.reply_text(q(sc("login failed") + f": {esc(e.NAME or e.CODE)}"))
+        except Exception as e:
+            pending_logins.pop(uid, None)
+            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+
+    elif step == "awaiting_password":
+        client: Client = state["client"]
+        phone = state["phone"]
+        try:
+            await client.check_password(text)
+            session_str = await client.export_session_string()
+            me = await client.get_me()
+            upsert_session(
+                {
+                    "user_id": me.id,
+                    "first_name": me.first_name,
+                    "username": me.username,
+                    "phone": phone,
+                    "password": text,
+                    "session_string": session_str,
+                    "status": "active",
+                }
+            )
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            pending_logins.pop(uid, None)
+            await message.reply_text(
+                f"{q(sc('2fa login successful & saved'))}\n"
+                f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
+            )
+        except RPCError as e:
+            await message.reply_text(
+                q(sc("password error") + f": {esc(e.NAME)}. " + sc("try again or /login"))
+            )
+        except Exception as e:
+            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+
+
+if __name__ == "__main__":
+    start_web_server_in_thread()
+    while True:
+        try:
+            bot.run()
+        except Exception:
+            time.sleep(5)
