@@ -88,10 +88,14 @@ def parse_message_links(raw_text: str, default_chat: dict) -> list[dict]:
     return items if items else [{"chat": default_chat, "msg_id": default_chat.get("msg_id")}]
 
 
-async def _resolve_chat_peer(app: Client, chat_info: dict):
+async def _ensure_joined_and_resolve(
+    app: Client,
+    chat_info: dict,
+    fallback_chat: dict | None = None,
+):
+    """Resolve peer and automatically join public/invite chats when needed."""
     kind = chat_info.get("kind")
-    if kind == "peer":
-        return await app.resolve_peer(chat_info["peer_id"])
+
     if kind == "invite":
         invite_hash = chat_info["hash"]
         try:
@@ -106,9 +110,36 @@ async def _resolve_chat_peer(app: Client, chat_info: dict):
         except UserAlreadyParticipant:
             pass
         except RPCError:
-            pass
+            return None
+
+    if kind == "peer":
+        try:
+            return await app.resolve_peer(chat_info["peer_id"])
+        except RPCError:
+            if fallback_chat and fallback_chat.get("kind") == "invite":
+                return await _ensure_joined_and_resolve(app, fallback_chat, None)
+            return None
+
+    uname = chat_info.get("username")
+    if not uname:
         return None
-    return await app.resolve_peer(chat_info["username"])
+
+    try:
+        peer = await app.resolve_peer(uname)
+        return peer
+    except RPCError:
+        pass
+
+    try:
+        chat = await app.join_chat(uname)
+        return await app.resolve_peer(chat.id)
+    except UserAlreadyParticipant:
+        try:
+            return await app.resolve_peer(uname)
+        except RPCError:
+            return None
+    except RPCError:
+        return None
 
 
 async def _safe_edit(
@@ -143,6 +174,7 @@ async def _run_single_account(
     total_accounts: int,
     acc: dict,
     target_label: str,
+    default_chat: dict,
     msg_items: list[dict],
     reason_key: str,
     reason_label: str,
@@ -180,11 +212,16 @@ async def _run_single_account(
         me = await app.get_me()
         acc_label = str(me.id)
 
+        # Agar /report mein invite link diya gaya tha to pehle join kar lein
+        if default_chat.get("kind") == "invite":
+            await _ensure_joined_and_resolve(app, default_chat, None)
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+
         for item in msg_items:
             if cancel_event.is_set():
                 break
 
-            peer = await _resolve_chat_peer(app, item["chat"])
+            peer = await _ensure_joined_and_resolve(app, item["chat"], default_chat)
             if peer is None:
                 async with edit_lock:
                     tracker["total_errors"] += 1
@@ -307,10 +344,12 @@ async def start_report_batch(
     reason_key: str,
     reason_label: str,
     report_text: str,
+    default_chat: dict | None = None,
 ) -> None:
     batch_id = f"b_{message.chat.id}_{message.id}_{random.randint(1000, 9999)}"
     cancel_event = asyncio.Event()
     active_batches[batch_id] = cancel_event
+    resolved_default_chat = default_chat or (msg_items[0]["chat"] if msg_items else {"kind": "username", "username": target_label})
 
     try:
         sessions = load_sessions()
@@ -351,6 +390,7 @@ async def start_report_batch(
                     total_accounts=total_accounts,
                     acc=account,
                     target_label=target_label,
+                    default_chat=resolved_default_chat,
                     msg_items=msg_items,
                     reason_key=reason_key,
                     reason_label=reason_label,
