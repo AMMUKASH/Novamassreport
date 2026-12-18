@@ -81,17 +81,17 @@ bot = Client(
 def main_menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton(sc("help & commands"), callback_data="menu:help"),
-            InlineKeyboardButton(sc("accounts"), callback_data="menu:accounts"),
+            InlineKeyboardButton(f"📚 {sc('help & commands')}", callback_data="menu:help"),
+            InlineKeyboardButton(f"👥 {sc('accounts')}", callback_data="menu:accounts"),
         ],
         [
-            InlineKeyboardButton(sc("login account"), callback_data="menu:login"),
-            InlineKeyboardButton(sc("update all"), callback_data="menu:update_all"),
+            InlineKeyboardButton(f"🔐 {sc('login account')}", callback_data="menu:login"),
+            InlineKeyboardButton(f"🔄 {sc('update all')}", callback_data="menu:update_all"),
         ],
     ]
     if is_owner(user_id):
-        rows.append([InlineKeyboardButton(sc("sudo list"), callback_data="menu:sudo_list")])
-    rows.append([InlineKeyboardButton(sc("owner"), url="https://t.me/CoderNova")])
+        rows.append([InlineKeyboardButton(f"🛡️ {sc('sudo list')}", callback_data="menu:sudo_list")])
+    rows.append([InlineKeyboardButton(f"👑 {sc('owner')}", url="https://t.me/CoderNova")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -99,16 +99,16 @@ def help_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(sc("how to login"), callback_data="help:login"),
-                InlineKeyboardButton(sc("how to report"), callback_data="help:report"),
+                InlineKeyboardButton(f"🔑 {sc('how to login')}", callback_data="help:login"),
+                InlineKeyboardButton(f"🚨 {sc('how to report')}", callback_data="help:report"),
             ],
             [
-                InlineKeyboardButton(sc("accounts & update"), callback_data="help:accounts"),
-                InlineKeyboardButton(sc("sudo & owner"), callback_data="help:sudo"),
+                InlineKeyboardButton(f"📂 {sc('accounts & update')}", callback_data="help:accounts"),
+                InlineKeyboardButton(f"⚡ {sc('sudo & owner')}", callback_data="help:sudo"),
             ],
             [
-                InlineKeyboardButton(sc("all commands"), callback_data="help:commands"),
-                InlineKeyboardButton(sc("back"), callback_data="menu:home"),
+                InlineKeyboardButton(f"📌 {sc('all commands')}", callback_data="help:commands"),
+                InlineKeyboardButton(f"⬅️ {sc('back')}", callback_data="menu:home"),
             ],
         ]
     )
@@ -137,8 +137,8 @@ def build_accounts_keyboard(sessions: list[dict]) -> InlineKeyboardMarkup:
             f"{idx}. {acc.get('first_name') or 'account'} "
             f"({acc.get('user_id') or acc.get('phone') or 'n/a'})"
         )
-        rows.append([InlineKeyboardButton(sc(label), callback_data=f"acc_view:{key}")])
-    rows.append([InlineKeyboardButton(sc("back"), callback_data="menu:home")])
+        rows.append([InlineKeyboardButton(f"👤 {sc(label)}", callback_data=f"acc_view:{key}")])
+    rows.append([InlineKeyboardButton(f"⬅️ {sc('back')}", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -487,8 +487,8 @@ async def account_detail_callback(_, query: CallbackQuery):
 
     back_kb = InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(sc("back to accounts"), callback_data="menu:accounts")],
-            [InlineKeyboardButton(sc("home"), callback_data="menu:home")],
+            [InlineKeyboardButton(f"⬅️ {sc('back to accounts')}", callback_data="menu:accounts")],
+            [InlineKeyboardButton(f"🏠 {sc('home')}", callback_data="menu:home")],
         ]
     )
 
