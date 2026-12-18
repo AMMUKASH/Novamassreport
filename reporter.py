@@ -80,13 +80,18 @@ async def _ensure_peer(client: Client, chat_info: dict[str, Any] | None):
     if not chat_info:
         return None
     ctype = chat_info.get("type")
+
     if ctype == "invite":
         invite_hash = chat_info.get("invite_hash")
         try:
             chat = await client.join_chat(f"https://t.me/+{invite_hash}")
             return await client.resolve_peer(chat.id)
         except UserAlreadyParticipant:
-            return None
+            try:
+                chat = await client.get_chat(f"https://t.me/+{invite_hash}")
+                return await client.resolve_peer(chat.id)
+            except RPCError:
+                return None
         except RPCError:
             return None
 
@@ -148,7 +153,13 @@ async def start_report_batch(
 
     sem = asyncio.Semaphore(max(1, MAX_CONCURRENT_ACCOUNTS))
     stats_lock = asyncio.Lock()
-    stats = {"sent": 0, "failed": 0, "flood": 0, "cancelled": False}
+    stats: dict[str, Any] = {
+        "sent": 0,
+        "failed": 0,
+        "flood": 0,
+        "cancelled": False,
+        "last_err": "",
+    }
 
     async def worker(idx: int, acc: dict[str, Any]) -> None:
         async with sem:
@@ -177,6 +188,7 @@ async def start_report_batch(
                     if peer is None:
                         async with stats_lock:
                             stats["failed"] += REPORTS_PER_ACCOUNT
+                            stats["last_err"] = "PEER_UNRESOLVED"
                         continue
 
                     msg_id = item.get("msg_id")
@@ -196,10 +208,12 @@ async def start_report_batch(
                         except FloodWait as fw:
                             async with stats_lock:
                                 stats["flood"] += 1
+                                stats["last_err"] = f"FLOOD_WAIT_{fw.value}"
                             await asyncio.sleep(min(float(fw.value), 60.0))
-                        except RPCError:
+                        except RPCError as e:
                             async with stats_lock:
                                 stats["failed"] += 1
+                                stats["last_err"] = str(e.NAME or e.CODE or type(e).__name__)
 
                         if r_num < REPORTS_PER_ACCOUNT and not cancel_event.is_set():
                             if LONG_PAUSE_EVERY > 0 and r_num % LONG_PAUSE_EVERY == 0:
@@ -209,9 +223,10 @@ async def start_report_batch(
 
                     if not cancel_event.is_set():
                         await asyncio.sleep(random.uniform(INTER_LINK_MIN_DELAY, INTER_LINK_MAX_DELAY))
-            except Exception:
+            except Exception as e:
                 async with stats_lock:
                     stats["failed"] += 1
+                    stats["last_err"] = type(e).__name__
             finally:
                 try:
                     if client.is_connected:
@@ -250,12 +265,16 @@ async def start_report_batch(
     sent_n = stats["sent"]
     failed_n = stats["failed"]
     flood_n = stats["flood"]
+    last_err = stats["last_err"]
+
+    err_line = f"\n{q(sc('last error') + ': ' + esc(last_err))}" if last_err else ""
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
             f"{q(sc('sent') + f': {sent_n}')}\n"
             f"{q(sc('failed') + f': {failed_n}')}\n"
             f"{q(sc('floodwaits') + f': {flood_n}')}"
+            f"{err_line}"
         )
     except Exception:
         pass
