@@ -1,94 +1,250 @@
-from pyrogram.raw import functions, types
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from typography import sc
+import asyncio
+import random
+import re
+import uuid
+from typing import Any
+from pyrogram import Client
+from pyrogram.errors import FloodWait, RPCError, UserAlreadyParticipant
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from config import (
+    API_HASH,
+    API_ID,
+    INTER_LINK_MAX_DELAY,
+    INTER_LINK_MIN_DELAY,
+    LONG_PAUSE_EVERY,
+    LONG_PAUSE_MAX,
+    LONG_PAUSE_MIN,
+    MAX_CONCURRENT_ACCOUNTS,
+    MAX_REPORT_DELAY,
+    MIN_REPORT_DELAY,
+    REPORTS_PER_ACCOUNT,
+)
+from database import load_sessions
+from reasons import build_report_request
+from typography import esc, q, sc
 
-REASON_LABELS = {
-    "spam": "Spam",
-    "violence": "Violence",
-    "pornography": "Pornography",
-    "child_abuse": "Child Abuse",
-    "copyright": "Copyright",
-    "geo_irrelevant": "Geo Irrelevant",
-    "fake": "Fake Account",
-    "illegal_drugs": "Illegal Drugs",
-    "personal_details": "Personal Details",
-    "terrorism": "Terrorism",
-    "other": "Other",
-}
-
-REASON_EMOJI_CODES = {
-    "spam": "#4477",
-    "violence": "#3256",
-    "pornography": "#5570",
-    "child_abuse": "#4345",
-    "copyright": "#2065",
-    "geo_irrelevant": "#6538",
-    "fake": "#8281",
-    "illegal_drugs": "#1778",
-    "personal_details": "#1371",
-    "terrorism": "#2753",
-    "other": "#3356",
-}
-
-REASON_FALLBACK_ICONS = {
-    "spam": "🚫",
-    "violence": "⚔️",
-    "pornography": "🔞",
-    "child_abuse": "🛡️",
-    "copyright": "©️",
-    "geo_irrelevant": "🌍",
-    "fake": "🎭",
-    "illegal_drugs": "💊",
-    "personal_details": "🔒",
-    "terrorism": "⚠️",
-    "other": "📌",
-}
+_ACTIVE_BATCHES: dict[str, asyncio.Event] = {}
 
 
-def build_report_reason_tl(reason_key: str):
-    mapping = {
-        "spam": types.InputReportReasonSpam(),
-        "violence": types.InputReportReasonViolence(),
-        "pornography": types.InputReportReasonPornography(),
-        "child_abuse": types.InputReportReasonChildAbuse(),
-        "copyright": types.InputReportReasonCopyright(),
-        "geo_irrelevant": types.InputReportReasonGeoIrrelevant(),
-        "fake": types.InputReportReasonFake(),
-        "illegal_drugs": types.InputReportReasonIllegalDrugs(),
-        "personal_details": types.InputReportReasonPersonalDetails(),
-        "terrorism": types.InputReportReasonTerrorism(),
-        "other": types.InputReportReasonOther(),
-    }
-    return mapping.get(reason_key, types.InputReportReasonOther())
+def cancel_active_batch(batch_id: str) -> bool:
+    ev = _ACTIVE_BATCHES.get(batch_id)
+    if ev is None:
+        return False
+    ev.set()
+    return True
 
 
-def build_report_request(peer, msg_ids: list[int] | None, reason_key: str, message_text: str):
-    reason = build_report_reason_tl(reason_key)
-    if msg_ids:
-        return functions.messages.Report(
-            peer=peer,
-            id=msg_ids,
-            reason=reason,
-            message=message_text or "",
-        )
-    return functions.account.ReportPeer(
-        peer=peer,
-        reason=reason,
-        message=message_text or "",
+def parse_target_chat(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    invite_match = re.search(r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", text)
+    if invite_match:
+        return {"type": "invite", "invite_hash": invite_match.group(1), "raw": text}
+
+    private_match = re.search(r"(?:https?://)?t\.me/c/(\d+)(?:/(\d+))?", text)
+    if private_match:
+        channel_id = int(f"-100{private_match.group(1)}")
+        msg_id = int(private_match.group(2)) if private_match.group(2) else None
+        return {"type": "private", "chat_id": channel_id, "msg_id": msg_id, "raw": text}
+
+    public_match = re.search(r"(?:https?://)?t\.me/([A-Za-z0-9_]+)(?:/(\d+))?", text)
+    if public_match:
+        username = public_match.group(1)
+        msg_id = int(public_match.group(2)) if public_match.group(2) else None
+        return {"type": "public", "username": username, "msg_id": msg_id, "raw": text}
+
+    username = text.lstrip("@")
+    return {"type": "public", "username": username, "msg_id": None, "raw": text}
+
+
+def parse_message_links(raw_text: str, default_chat: dict[str, Any] | None) -> list[dict[str, Any]]:
+    cleaned = (raw_text or "").strip()
+    if not cleaned or cleaned == "-":
+        return [{"chat": default_chat, "msg_id": None}]
+
+    tokens = re.split(r"[\s,]+", cleaned)
+    items: list[dict[str, Any]] = []
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        if t.isdigit():
+            items.append({"chat": default_chat, "msg_id": int(t)})
+            continue
+        info = parse_target_chat(t)
+        items.append({"chat": info, "msg_id": info.get("msg_id")})
+
+    return items or [{"chat": default_chat, "msg_id": None}]
+
+
+async def _ensure_peer(client: Client, chat_info: dict[str, Any] | None):
+    if not chat_info:
+        return None
+    ctype = chat_info.get("type")
+    if ctype == "invite":
+        invite_hash = chat_info.get("invite_hash")
+        try:
+            chat = await client.join_chat(f"https://t.me/+{invite_hash}")
+            return await client.resolve_peer(chat.id)
+        except UserAlreadyParticipant:
+            return None
+        except RPCError:
+            return None
+
+    if ctype == "private":
+        chat_id = chat_info.get("chat_id")
+        try:
+            return await client.resolve_peer(chat_id)
+        except RPCError:
+            return None
+
+    username = chat_info.get("username")
+    if not username:
+        return None
+    try:
+        return await client.resolve_peer(username)
+    except RPCError:
+        try:
+            chat = await client.join_chat(username)
+            return await client.resolve_peer(chat.id)
+        except UserAlreadyParticipant:
+            try:
+                return await client.resolve_peer(username)
+            except RPCError:
+                return None
+        except RPCError:
+            return None
+
+
+async def start_report_batch(
+    message: Message,
+    target_label: str,
+    msg_items: list[dict[str, Any]],
+    reason_key: str,
+    reason_label: str,
+    report_text: str,
+    default_chat: dict[str, Any] | None = None,
+) -> None:
+    sessions = load_sessions()
+    if not sessions:
+        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        return
+
+    batch_id = uuid.uuid4().hex[:8]
+    cancel_event = asyncio.Event()
+    _ACTIVE_BATCHES[batch_id] = cancel_event
+
+    cancel_kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"🛑 {sc('cancel batch')}", callback_data=f"batch_cancel:{batch_id}")]]
     )
 
+    total_planned = len(sessions) * len(msg_items) * REPORTS_PER_ACCOUNT
+    status_msg = await message.reply_text(
+        f"{q(sc('batch started') + f' ({batch_id})')}\n"
+        f"{q(sc('target') + ': ' + esc(target_label))}\n"
+        f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
+        f"{q(sc('planned reports') + f': {total_planned}')}",
+        reply_markup=cancel_kb,
+    )
 
-def build_report_keyboard() -> InlineKeyboardMarkup:
-    keys = list(REASON_LABELS.keys())
-    rows: list[list[InlineKeyboardButton]] = []
+    sem = asyncio.Semaphore(max(1, MAX_CONCURRENT_ACCOUNTS))
+    stats_lock = asyncio.Lock()
+    stats = {"sent": 0, "failed": 0, "flood": 0, "cancelled": False}
 
-    for i in range(0, len(keys), 2):
-        row: list[InlineKeyboardButton] = []
-        for k in keys[i : i + 2]:
-            icon = REASON_FALLBACK_ICONS.get(k, "•")
-            label = sc(REASON_LABELS[k])
-            row.append(InlineKeyboardButton(f"{icon} {label}", callback_data=f"rep_reason:{k}"))
-        rows.append(row)
+    async def worker(idx: int, acc: dict[str, Any]) -> None:
+        async with sem:
+            if cancel_event.is_set():
+                async with stats_lock:
+                    stats["cancelled"] = True
+                return
 
-    rows.append([InlineKeyboardButton(f"❌ {sc('cancel')}", callback_data="rep_cancel")])
-    return InlineKeyboardMarkup(rows)
+            client = Client(
+                name=f"rep_{batch_id}_{idx}_{random.randint(1000, 9999)}",
+                api_id=API_ID,
+                api_hash=API_HASH,
+                session_string=acc.get("session_string", ""),
+                in_memory=True,
+            )
+            try:
+                await client.start()
+                for item in msg_items:
+                    if cancel_event.is_set():
+                        async with stats_lock:
+                            stats["cancelled"] = True
+                        break
+
+                    chat_info = item.get("chat") or default_chat
+                    peer = await _ensure_peer(client, chat_info)
+                    if peer is None:
+                        async with stats_lock:
+                            stats["failed"] += REPORTS_PER_ACCOUNT
+                        continue
+
+                    msg_id = item.get("msg_id")
+                    msg_ids = [msg_id] if isinstance(msg_id, int) else None
+
+                    for r_num in range(1, REPORTS_PER_ACCOUNT + 1):
+                        if cancel_event.is_set():
+                            async with stats_lock:
+                                stats["cancelled"] = True
+                            break
+
+                        req = build_report_request(peer, msg_ids, reason_key, report_text)
+                        try:
+                            await client.invoke(req)
+                            async with stats_lock:
+                                stats["sent"] += 1
+                        except FloodWait as fw:
+                            async with stats_lock:
+                                stats["flood"] += 1
+                            await asyncio.sleep(min(float(fw.value), 60.0))
+                        except RPCError:
+                            async with stats_lock:
+                                stats["failed"] += 1
+
+                        if r_num < REPORTS_PER_ACCOUNT and not cancel_event.is_set():
+                            if LONG_PAUSE_EVERY > 0 and r_num % LONG_PAUSE_EVERY == 0:
+                                await asyncio.sleep(random.uniform(LONG_PAUSE_MIN, LONG_PAUSE_MAX))
+                            else:
+                                await asyncio.sleep(random.uniform(MIN_REPORT_DELAY, MAX_REPORT_DELAY))
+
+                    if not cancel_event.is_set():
+                        await asyncio.sleep(random.uniform(INTER_LINK_MIN_DELAY, INTER_LINK_MAX_DELAY))
+            except Exception:
+                async with stats_lock:
+                    stats["failed"] += 1
+            finally:
+                try:
+                    if client.is_connected:
+                        await client.stop()
+                except Exception:
+                    pass
+
+    async def progress_updater() -> None:
+        while not cancel_event.is_set():
+            await asyncio.sleep(5)
+            try:
+                await status_msg.edit_text(
+                    f"{q(sc('batch running') + f' ({batch_id})')}\n"
+                    f"{q(sc('sent') + f': {stats[\"sent\"]} | ' + sc('failed') + f': {stats[\"failed\"]} | ' + sc('flood') + f': {stats[\"flood\"]}')}",
+                    reply_markup=cancel_kb,
+                )
+            except Exception:
+                pass
+
+    updater_task = asyncio.create_task(progress_updater())
+    tasks = [asyncio.create_task(worker(i, acc)) for i, acc in enumerate(sessions, start=1)]
+    await asyncio.gather(*tasks, return_exceptions=True)
+    cancel_event.set()
+    updater_task.cancel()
+    _ACTIVE_BATCHES.pop(batch_id, None)
+
+    state_label = "cancelled" if stats["cancelled"] else "completed"
+    try:
+        await status_msg.edit_text(
+            f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
+            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
+            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
+            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
+        )
+    except Exception:
+        pass
