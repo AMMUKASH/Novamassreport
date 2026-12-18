@@ -33,6 +33,7 @@ from config import (
 )
 from database import (
     add_sudo,
+    clear_all_sessions,
     get_sudo_ids,
     is_authorized,
     is_owner,
@@ -53,6 +54,7 @@ from web_server import start_web_server_in_thread
 
 pending_logins: dict[int, dict] = {}
 pending_reports: dict[int, dict] = {}
+pending_remove_all: set[int] = set()
 account_sessions_cache: dict[str, dict] = {}
 
 
@@ -150,6 +152,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('/login - ' + sc('login account & save session'))}\n"
             f"{q('/update_all - ' + sc('refresh all accounts in db'))}\n"
             f"{q('/accounts - ' + sc('view all account buttons & details'))}\n"
+            f"{q('/remove_all - ' + sc('owner: logout & remove all accounts'))}\n"
             f"{q('/report <link/@target> - ' + sc('choose reason, links & text'))}\n"
             f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
             f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
@@ -175,7 +178,8 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q(sc('accounts & update guide'))}\n"
             f"{q(sc('tap /accounts to see every saved account button'))}\n"
             f"{q(sc('tap an account button to view name, username, user id, phone, password & session string'))}\n"
-            f"{q(sc('use /update_all to refresh profile & session without removing any account'))}"
+            f"{q(sc('use /update_all to refresh profile & session without removing any account'))}\n"
+            f"{q(sc('use /remove_all to logout & clear all accounts'))}"
         ),
         "sudo": (
             f"{q(sc('owner & sudo guide'))}\n"
@@ -189,6 +193,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('/login')}\n"
             f"{q('/update_all')}\n"
             f"{q('/accounts')}\n"
+            f"{q('/remove_all')}\n"
             f"{q('/report <link/@target>')}\n"
             f"{q('/addsudo <user_id>')}\n"
             f"{q('/delsudo <user_id>')}\n"
@@ -271,6 +276,108 @@ async def accounts_cmd(_, message: Message):
         f"{q(sc('tap an account button to view details'))}",
         reply_markup=build_accounts_keyboard(sessions),
     )
+
+
+@bot.on_message(filters.command("remove_all") & owner_only)
+async def remove_all_cmd(_, message: Message):
+    uid = message.from_user.id
+    sessions = load_sessions()
+    if not sessions:
+        await message.reply_text(q(sc("no accounts saved in db.")))
+        return
+
+    pending_remove_all.add(uid)
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"🗑️ {sc('yes, logout all')}", callback_data="remall:confirm"
+                ),
+                InlineKeyboardButton(f"❌ {sc('cancel')}", callback_data="remall:cancel"),
+            ]
+        ]
+    )
+    await message.reply_text(
+        f"{q(sc('warning: logout & remove all accounts?'))}\n"
+        f"{q(sc('total accounts') + f': {len(sessions)}')}",
+        reply_markup=kb,
+    )
+
+
+@bot.on_callback_query(filters.regex(r"^remall:") & owner_only)
+async def remove_all_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    action = query.data.split(":", 1)[1]
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    if action == "cancel":
+        pending_remove_all.discard(uid)
+        try:
+            await query.message.edit_text(q(sc("remove_all cancelled.")))
+        except Exception:
+            pass
+        return
+
+    if uid not in pending_remove_all:
+        try:
+            await query.answer(sc("run /remove_all first"), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    pending_remove_all.discard(uid)
+    sessions = load_sessions()
+    logged_out = 0
+    failed_logout = 0
+
+    try:
+        await query.message.edit_text(
+            q(sc(f"logging out {len(sessions)} accounts..."))
+        )
+    except Exception:
+        pass
+
+    for idx, acc in enumerate(sessions, start=1):
+        sess = acc.get("session_string") or ""
+        if not sess:
+            failed_logout += 1
+            continue
+        client = Client(
+            name=f"logout_{idx}_{random.randint(10000, 99999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=sess,
+            in_memory=True,
+        )
+        try:
+            await client.start()
+            await client.log_out()
+            logged_out += 1
+        except Exception:
+            failed_logout += 1
+        finally:
+            try:
+                if client.is_connected:
+                    await client.stop()
+            except Exception:
+                pass
+
+    deleted_db = clear_all_sessions()
+    account_sessions_cache.clear()
+
+    try:
+        await query.message.edit_text(
+            f"{q(sc('remove_all complete'))}\n"
+            f"{q(sc('logged out') + f': {logged_out}')}\n"
+            f"{q(sc('logout errors') + f': {failed_logout}')}\n"
+            f"{q(sc('deleted from db') + f': {deleted_db}')}"
+        )
+    except Exception:
+        pass
 
 
 @bot.on_message(filters.command("update_all") & authorized_only)
@@ -567,7 +674,18 @@ async def report_reason_callback(_, query: CallbackQuery):
     filters.private
     & filters.text
     & ~filters.command(
-        ["start", "help", "login", "update_all", "accounts", "report", "addsudo", "delsudo", "sudolist"]
+        [
+            "start",
+            "help",
+            "login",
+            "update_all",
+            "accounts",
+            "remove_all",
+            "report",
+            "addsudo",
+            "delsudo",
+            "sudolist",
+        ]
     )
     & authorized_only
 )
