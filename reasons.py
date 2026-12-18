@@ -44,38 +44,78 @@ REASON_FALLBACK_ICONS = {
     "other": "📌",
 }
 
+_REASON_OPTION_MAP: dict[str, bytes] = {
+    "spam": b"inputReportReasonSpam",
+    "violence": b"inputReportReasonViolence",
+    "pornography": b"inputReportReasonPornography",
+    "child_abuse": b"inputReportReasonChildAbuse",
+    "copyright": b"inputReportReasonCopyright",
+    "geo_irrelevant": b"inputReportReasonGeoIrrelevant",
+    "fake": b"inputReportReasonFake",
+    "illegal_drugs": b"inputReportReasonIllegalDrugs",
+    "personal_details": b"inputReportReasonPersonalDetails",
+    "terrorism": b"inputReportReasonTerrorism",
+    "other": b"inputReportReasonOther",
+}
 
-def build_report_reason_tl(reason_key: str):
-    mapping = {
-        "spam": types.InputReportReasonSpam(),
-        "violence": types.InputReportReasonViolence(),
-        "pornography": types.InputReportReasonPornography(),
-        "child_abuse": types.InputReportReasonChildAbuse(),
-        "copyright": types.InputReportReasonCopyright(),
-        "geo_irrelevant": types.InputReportReasonGeoIrrelevant(),
-        "fake": types.InputReportReasonFake(),
-        "illegal_drugs": types.InputReportReasonIllegalDrugs(),
-        "personal_details": types.InputReportReasonPersonalDetails(),
-        "terrorism": types.InputReportReasonTerrorism(),
-        "other": types.InputReportReasonOther(),
+
+def build_report_option(reason_key: str) -> bytes:
+    return _REASON_OPTION_MAP.get(reason_key, b"inputReportReasonOther")
+
+
+def _legacy_reason_tl(reason_key: str):
+    attr_map = {
+        "spam": "InputReportReasonSpam",
+        "violence": "InputReportReasonViolence",
+        "pornography": "InputReportReasonPornography",
+        "child_abuse": "InputReportReasonChildAbuse",
+        "copyright": "InputReportReasonCopyright",
+        "geo_irrelevant": "InputReportReasonGeoIrrelevant",
+        "fake": "InputReportReasonFake",
+        "illegal_drugs": "InputReportReasonIllegalDrugs",
+        "personal_details": "InputReportReasonPersonalDetails",
+        "terrorism": "InputReportReasonTerrorism",
+        "other": "InputReportReasonOther",
     }
-    return mapping.get(reason_key, types.InputReportReasonOther())
+    cls_name = attr_map.get(reason_key, "InputReportReasonOther")
+    cls = getattr(types, cls_name, None)
+    if cls is not None:
+        return cls()
+    return getattr(types, "InputReportReasonOther")()
 
 
 def build_report_request(peer, msg_ids: list[int] | None, reason_key: str, message_text: str):
-    reason = build_report_reason_tl(reason_key)
+    msg_text = message_text or ""
+    option = build_report_option(reason_key)
+
     if msg_ids:
-        return functions.messages.Report(
+        try:
+            return functions.messages.Report(
+                peer=peer,
+                id=msg_ids,
+                option=option,
+                message=msg_text,
+            )
+        except TypeError:
+            return functions.messages.Report(
+                peer=peer,
+                id=msg_ids,
+                reason=_legacy_reason_tl(reason_key),
+                message=msg_text,
+            )
+
+    try:
+        return functions.account.ReportPeer(
             peer=peer,
-            id=msg_ids,
-            reason=reason,
-            message=message_text or "",
+            reason=_legacy_reason_tl(reason_key),
+            message=msg_text,
         )
-    return functions.account.ReportPeer(
-        peer=peer,
-        reason=reason,
-        message=message_text or "",
-    )
+    except TypeError:
+        return functions.account.ReportPeer(
+            peer=peer,
+            option=option,
+            message=msg_text,
+        )
 
 
 def build_report_keyboard() -> InlineKeyboardMarkup:
