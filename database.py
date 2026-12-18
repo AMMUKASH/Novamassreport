@@ -121,3 +121,12 @@ def replace_all_sessions(sessions: list[dict[str, Any]]) -> bool:
         return True
     except PyMongoError:
         return False
+
+
+def clear_all_sessions() -> int:
+    try:
+        col = _get_db()["accounts"]
+        res = col.delete_many({})
+        return int(res.deleted_count)
+    except PyMongoError:
+        return 0
