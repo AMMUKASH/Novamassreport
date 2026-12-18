@@ -222,10 +222,18 @@ async def start_report_batch(
     async def progress_updater() -> None:
         while not cancel_event.is_set():
             await asyncio.sleep(5)
+            sent_n = stats["sent"]
+            failed_n = stats["failed"]
+            flood_n = stats["flood"]
+            line = (
+                f"{sc('sent')}: {sent_n} | "
+                f"{sc('failed')}: {failed_n} | "
+                f"{sc('flood')}: {flood_n}"
+            )
             try:
                 await status_msg.edit_text(
                     f"{q(sc('batch running') + f' ({batch_id})')}\n"
-                    f"{q(sc('sent') + f': {stats[\"sent\"]} | ' + sc('failed') + f': {stats[\"failed\"]} | ' + sc('flood') + f': {stats[\"flood\"]}')}",
+                    f"{q(line)}",
                     reply_markup=cancel_kb,
                 )
             except Exception:
@@ -239,12 +247,15 @@ async def start_report_batch(
     _ACTIVE_BATCHES.pop(batch_id, None)
 
     state_label = "cancelled" if stats["cancelled"] else "completed"
+    sent_n = stats["sent"]
+    failed_n = stats["failed"]
+    flood_n = stats["flood"]
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
-            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
-            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
-            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
+            f"{q(sc('sent') + f': {sent_n}')}\n"
+            f"{q(sc('failed') + f': {failed_n}')}\n"
+            f"{q(sc('floodwaits') + f': {flood_n}')}"
         )
     except Exception:
         pass
