@@ -4,7 +4,15 @@ import re
 import uuid
 from typing import Any
 from pyrogram import Client
-from pyrogram.errors import FloodWait, RPCError, UserAlreadyParticipant
+from pyrogram.errors import (
+    ChannelPrivate,
+    FloodWait,
+    InviteHashExpired,
+    InviteRequestSent,
+    PeerIdInvalid,
+    RPCError,
+    UserAlreadyParticipant,
+)
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from config import (
     API_HASH,
@@ -38,7 +46,12 @@ def parse_target_chat(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     invite_match = re.search(r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", text)
     if invite_match:
-        return {"type": "invite", "invite_hash": invite_match.group(1), "raw": text}
+        return {
+            "type": "invite",
+            "invite_hash": invite_match.group(1),
+            "invite_url": f"https://t.me/+{invite_match.group(1)}",
+            "raw": text,
+        }
 
     private_match = re.search(r"(?:https?://)?t\.me/c/(\d+)(?:/(\d+))?", text)
     if private_match:
@@ -71,53 +84,84 @@ def parse_message_links(raw_text: str, default_chat: dict[str, Any] | None) -> l
             items.append({"chat": default_chat, "msg_id": int(t)})
             continue
         info = parse_target_chat(t)
+        if info.get("type") == "private" and default_chat and default_chat.get("type") == "invite":
+            info = {**default_chat, "chat_id": info.get("chat_id"), "msg_id": info.get("msg_id")}
         items.append({"chat": info, "msg_id": info.get("msg_id")})
 
     return items or [{"chat": default_chat, "msg_id": None}]
 
 
-async def _ensure_peer(client: Client, chat_info: dict[str, Any] | None):
+async def _warm_dialog_peer(client: Client, target_chat_id: int | None = None):
+    async for dialog in client.get_dialogs(limit=200):
+        chat = dialog.chat
+        if target_chat_id is not None and chat.id == target_chat_id:
+            return await client.resolve_peer(chat.id)
+    if target_chat_id is not None:
+        return await client.resolve_peer(target_chat_id)
+    return None
+
+
+async def _ensure_peer(
+    client: Client, chat_info: dict[str, Any] | None
+) -> tuple[Any, str | None]:
     if not chat_info:
-        return None
+        return None, "NO_CHAT_INFO"
+
     ctype = chat_info.get("type")
 
     if ctype == "invite":
         invite_hash = chat_info.get("invite_hash")
+        invite_url = chat_info.get("invite_url") or f"https://t.me/+{invite_hash}"
+        target_chat_id = chat_info.get("chat_id")
         try:
-            chat = await client.join_chat(f"https://t.me/+{invite_hash}")
-            return await client.resolve_peer(chat.id)
+            chat = await client.join_chat(invite_url)
+            return await client.resolve_peer(chat.id), None
         except UserAlreadyParticipant:
             try:
-                chat = await client.get_chat(f"https://t.me/+{invite_hash}")
-                return await client.resolve_peer(chat.id)
+                if target_chat_id is not None:
+                    return await client.resolve_peer(target_chat_id), None
+                chat = await client.get_chat(invite_url)
+                return await client.resolve_peer(chat.id), None
             except RPCError:
-                return None
-        except RPCError:
-            return None
+                try:
+                    peer = await _warm_dialog_peer(client, target_chat_id)
+                    return peer, None
+                except RPCError as e:
+                    return None, e.NAME or "ALREADY_PARTICIPANT_UNRESOLVED"
+        except (InviteHashExpired, InviteRequestSent, ChannelPrivate, PeerIdInvalid) as e:
+            return None, e.NAME or type(e).__name__
+        except RPCError as e:
+            return None, e.NAME or e.CODE or "INVITE_JOIN_FAILED"
 
     if ctype == "private":
         chat_id = chat_info.get("chat_id")
         try:
-            return await client.resolve_peer(chat_id)
+            return await client.resolve_peer(chat_id), None
         except RPCError:
-            return None
+            try:
+                peer = await _warm_dialog_peer(client, chat_id)
+                return peer, None
+            except (ChannelPrivate, PeerIdInvalid) as e:
+                return None, e.NAME or "PRIVATE_GROUP_NOT_JOINED"
+            except RPCError as e:
+                return None, e.NAME or e.CODE or "PRIVATE_PEER_UNRESOLVED"
 
     username = chat_info.get("username")
     if not username:
-        return None
+        return None, "MISSING_USERNAME"
     try:
-        return await client.resolve_peer(username)
+        return await client.resolve_peer(username), None
     except RPCError:
         try:
             chat = await client.join_chat(username)
-            return await client.resolve_peer(chat.id)
+            return await client.resolve_peer(chat.id), None
         except UserAlreadyParticipant:
             try:
-                return await client.resolve_peer(username)
-            except RPCError:
-                return None
-        except RPCError:
-            return None
+                return await client.resolve_peer(username), None
+            except RPCError as e:
+                return None, e.NAME or "PUBLIC_UNRESOLVED"
+        except RPCError as e:
+            return None, e.NAME or e.CODE or "PUBLIC_JOIN_FAILED"
 
 
 async def start_report_batch(
@@ -184,11 +228,11 @@ async def start_report_batch(
                         break
 
                     chat_info = item.get("chat") or default_chat
-                    peer = await _ensure_peer(client, chat_info)
+                    peer, peer_err = await _ensure_peer(client, chat_info)
                     if peer is None:
                         async with stats_lock:
                             stats["failed"] += REPORTS_PER_ACCOUNT
-                            stats["last_err"] = "PEER_UNRESOLVED"
+                            stats["last_err"] = peer_err or "PEER_UNRESOLVED"
                         continue
 
                     msg_id = item.get("msg_id")
