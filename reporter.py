@@ -131,7 +131,7 @@ async def _ensure_peer(
         except (InviteHashExpired, InviteRequestSent, ChannelPrivate, PeerIdInvalid) as e:
             return None, e.NAME or type(e).__name__
         except RPCError as e:
-            return None, e.NAME or e.CODE or "INVITE_JOIN_FAILED"
+            return None, e.NAME or str(e.CODE or "INVITE_JOIN_FAILED")
 
     if ctype == "private":
         chat_id = chat_info.get("chat_id")
@@ -144,7 +144,7 @@ async def _ensure_peer(
             except (ChannelPrivate, PeerIdInvalid) as e:
                 return None, e.NAME or "PRIVATE_GROUP_NOT_JOINED"
             except RPCError as e:
-                return None, e.NAME or e.CODE or "PRIVATE_PEER_UNRESOLVED"
+                return None, e.NAME or str(e.CODE or "PRIVATE_PEER_UNRESOLVED")
 
     username = chat_info.get("username")
     if not username:
@@ -161,7 +161,7 @@ async def _ensure_peer(
             except RPCError as e:
                 return None, e.NAME or "PUBLIC_UNRESOLVED"
         except RPCError as e:
-            return None, e.NAME or e.CODE or "PUBLIC_JOIN_FAILED"
+            return None, e.NAME or str(e.CODE or "PUBLIC_JOIN_FAILED")
 
 
 async def start_report_batch(
@@ -172,10 +172,12 @@ async def start_report_batch(
     reason_label: str,
     report_text: str,
     default_chat: dict[str, Any] | None = None,
+    caller_id: int | None = None,
 ) -> None:
-    sessions = load_sessions()
+    actor_id = caller_id if caller_id is not None else (message.from_user.id if message.from_user else None)
+    sessions = load_sessions(actor_id=actor_id)
     if not sessions:
-        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        await message.reply_text(q(sc("no accounts saved for your access. use /login")))
         return
 
     batch_id = uuid.uuid4().hex[:8]
@@ -191,7 +193,7 @@ async def start_report_batch(
         f"{q(sc('batch started') + f' ({batch_id})')}\n"
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
         f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
-        f"{q(sc('planned reports') + f': {total_planned}')}",
+        f"{q(sc('accounts') + f': {len(sessions)} | ' + sc('planned') + f': {total_planned}')}",
         reply_markup=cancel_kb,
     )
 
@@ -203,7 +205,12 @@ async def start_report_batch(
         "flood": 0,
         "cancelled": False,
         "last_err": "",
+        "err_counts": {},
     }
+
+    def _record_err(key: str, count: int = 1) -> None:
+        stats["last_err"] = key
+        stats["err_counts"][key] = stats["err_counts"].get(key, 0) + count
 
     async def worker(idx: int, acc: dict[str, Any]) -> None:
         async with sem:
@@ -232,7 +239,7 @@ async def start_report_batch(
                     if peer is None:
                         async with stats_lock:
                             stats["failed"] += REPORTS_PER_ACCOUNT
-                            stats["last_err"] = peer_err or "PEER_UNRESOLVED"
+                            _record_err(peer_err or "PEER_UNRESOLVED", REPORTS_PER_ACCOUNT)
                         continue
 
                     msg_id = item.get("msg_id")
@@ -252,12 +259,12 @@ async def start_report_batch(
                         except FloodWait as fw:
                             async with stats_lock:
                                 stats["flood"] += 1
-                                stats["last_err"] = f"FLOOD_WAIT_{fw.value}"
+                                _record_err(f"FLOOD_WAIT_{fw.value}", 1)
                             await asyncio.sleep(min(float(fw.value), 60.0))
                         except RPCError as e:
                             async with stats_lock:
                                 stats["failed"] += 1
-                                stats["last_err"] = str(e.NAME or e.CODE or type(e).__name__)
+                                _record_err(str(e.NAME or e.CODE or type(e).__name__), 1)
 
                         if r_num < REPORTS_PER_ACCOUNT and not cancel_event.is_set():
                             if LONG_PAUSE_EVERY > 0 and r_num % LONG_PAUSE_EVERY == 0:
@@ -270,7 +277,7 @@ async def start_report_batch(
             except Exception as e:
                 async with stats_lock:
                     stats["failed"] += 1
-                    stats["last_err"] = type(e).__name__
+                    _record_err(type(e).__name__, 1)
             finally:
                 try:
                     if client.is_connected:
@@ -281,18 +288,14 @@ async def start_report_batch(
     async def progress_updater() -> None:
         while not cancel_event.is_set():
             await asyncio.sleep(5)
-            sent_n = stats["sent"]
-            failed_n = stats["failed"]
-            flood_n = stats["flood"]
             line = (
-                f"{sc('sent')}: {sent_n} | "
-                f"{sc('failed')}: {failed_n} | "
-                f"{sc('flood')}: {flood_n}"
+                f"{sc('sent')}: {stats['sent']} | "
+                f"{sc('failed')}: {stats['failed']} | "
+                f"{sc('flood')}: {stats['flood']}"
             )
             try:
                 await status_msg.edit_text(
-                    f"{q(sc('batch running') + f' ({batch_id})')}\n"
-                    f"{q(line)}",
+                    f"{q(sc('batch running') + f' ({batch_id})')}\n{q(line)}",
                     reply_markup=cancel_kb,
                 )
             except Exception:
@@ -306,19 +309,18 @@ async def start_report_batch(
     _ACTIVE_BATCHES.pop(batch_id, None)
 
     state_label = "cancelled" if stats["cancelled"] else "completed"
-    sent_n = stats["sent"]
-    failed_n = stats["failed"]
-    flood_n = stats["flood"]
-    last_err = stats["last_err"]
+    err_summary = ""
+    if stats["err_counts"]:
+        parts = [f"{k}:{v}" for k, v in stats["err_counts"].items()]
+        err_summary = f"\n{q(sc('errors') + ': ' + esc(', '.join(parts)))}"
 
-    err_line = f"\n{q(sc('last error') + ': ' + esc(last_err))}" if last_err else ""
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
-            f"{q(sc('sent') + f': {sent_n}')}\n"
-            f"{q(sc('failed') + f': {failed_n}')}\n"
-            f"{q(sc('floodwaits') + f': {flood_n}')}"
-            f"{err_line}"
+            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
+            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
+            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
+            f"{err_summary}"
         )
     except Exception:
         pass
