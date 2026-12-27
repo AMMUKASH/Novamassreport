@@ -16,20 +16,6 @@ REASON_LABELS = {
     "other": "Other",
 }
 
-REASON_EMOJI_CODES = {
-    "spam": "#4477",
-    "violence": "#3256",
-    "pornography": "#5570",
-    "child_abuse": "#4345",
-    "copyright": "#2065",
-    "geo_irrelevant": "#6538",
-    "fake": "#8281",
-    "illegal_drugs": "#1778",
-    "personal_details": "#1371",
-    "terrorism": "#2753",
-    "other": "#3356",
-}
-
 REASON_FALLBACK_ICONS = {
     "spam": "🚫",
     "violence": "⚔️",
@@ -44,78 +30,84 @@ REASON_FALLBACK_ICONS = {
     "other": "📌",
 }
 
-_REASON_OPTION_MAP: dict[str, bytes] = {
-    "spam": b"inputReportReasonSpam",
-    "violence": b"inputReportReasonViolence",
-    "pornography": b"inputReportReasonPornography",
-    "child_abuse": b"inputReportReasonChildAbuse",
-    "copyright": b"inputReportReasonCopyright",
-    "geo_irrelevant": b"inputReportReasonGeoIrrelevant",
-    "fake": b"inputReportReasonFake",
-    "illegal_drugs": b"inputReportReasonIllegalDrugs",
-    "personal_details": b"inputReportReasonPersonalDetails",
-    "terrorism": b"inputReportReasonTerrorism",
-    "other": b"inputReportReasonOther",
+_REASON_TL_MAP = {
+    "spam": "InputReportReasonSpam",
+    "violence": "InputReportReasonViolence",
+    "pornography": "InputReportReasonPornography",
+    "child_abuse": "InputReportReasonChildAbuse",
+    "copyright": "InputReportReasonCopyright",
+    "geo_irrelevant": "InputReportReasonGeoIrrelevant",
+    "fake": "InputReportReasonFake",
+    "illegal_drugs": "InputReportReasonIllegalDrugs",
+    "personal_details": "InputReportReasonPersonalDetails",
+    "terrorism": "InputReportReasonTerrorism",
+    "other": "InputReportReasonOther",
 }
 
 
-def build_report_option(reason_key: str) -> bytes:
-    return _REASON_OPTION_MAP.get(reason_key, b"inputReportReasonOther")
-
-
-def _legacy_reason_tl(reason_key: str):
-    attr_map = {
-        "spam": "InputReportReasonSpam",
-        "violence": "InputReportReasonViolence",
-        "pornography": "InputReportReasonPornography",
-        "child_abuse": "InputReportReasonChildAbuse",
-        "copyright": "InputReportReasonCopyright",
-        "geo_irrelevant": "InputReportReasonGeoIrrelevant",
-        "fake": "InputReportReasonFake",
-        "illegal_drugs": "InputReportReasonIllegalDrugs",
-        "personal_details": "InputReportReasonPersonalDetails",
-        "terrorism": "InputReportReasonTerrorism",
-        "other": "InputReportReasonOther",
-    }
-    cls_name = attr_map.get(reason_key, "InputReportReasonOther")
+def build_report_reason_tl(reason_key: str):
+    cls_name = _REASON_TL_MAP.get(reason_key, "InputReportReasonOther")
     cls = getattr(types, cls_name, None)
-    if cls is not None:
+    if callable(cls):
         return cls()
-    return getattr(types, "InputReportReasonOther")()
+    fallback = getattr(types, "InputReportReasonOther", None)
+    return fallback() if callable(fallback) else None
 
 
-def build_report_request(peer, msg_ids: list[int] | None, reason_key: str, message_text: str):
-    msg_text = message_text or ""
-    option = build_report_option(reason_key)
+def build_report_request(
+    peer,
+    msg_ids: list[int] | None,
+    reason_key: str,
+    message_text: str,
+    option_bytes: bytes | None = None,
+):
+    msg_text = (message_text or "")[:1024]
+    reason_tl = build_report_reason_tl(reason_key)
 
     if msg_ids:
+        # Prefer server-issued option bytes if available; otherwise use TL reason
+        if option_bytes:
+            try:
+                return functions.messages.Report(
+                    peer=peer,
+                    id=msg_ids,
+                    option=option_bytes,
+                    message=msg_text,
+                )
+            except TypeError:
+                pass
+
+        if reason_tl is not None:
+            try:
+                return functions.messages.Report(
+                    peer=peer,
+                    id=msg_ids,
+                    reason=reason_tl,
+                    message=msg_text,
+                )
+            except TypeError:
+                pass
+
+        return functions.messages.Report(
+            peer=peer,
+            id=msg_ids,
+            message=msg_text,
+        )
+
+    if reason_tl is not None:
         try:
-            return functions.messages.Report(
+            return functions.account.ReportPeer(
                 peer=peer,
-                id=msg_ids,
-                option=option,
+                reason=reason_tl,
                 message=msg_text,
             )
         except TypeError:
-            return functions.messages.Report(
-                peer=peer,
-                id=msg_ids,
-                reason=_legacy_reason_tl(reason_key),
-                message=msg_text,
-            )
+            pass
 
-    try:
-        return functions.account.ReportPeer(
-            peer=peer,
-            reason=_legacy_reason_tl(reason_key),
-            message=msg_text,
-        )
-    except TypeError:
-        return functions.account.ReportPeer(
-            peer=peer,
-            option=option,
-            message=msg_text,
-        )
+    return functions.account.ReportPeer(
+        peer=peer,
+        message=msg_text,
+    )
 
 
 def build_report_keyboard() -> InlineKeyboardMarkup:
