@@ -174,7 +174,11 @@ async def start_report_batch(
     default_chat: dict[str, Any] | None = None,
     caller_id: int | None = None,
 ) -> None:
-    actor_id = caller_id if caller_id is not None else (message.from_user.id if message.from_user else None)
+    actor_id = (
+        caller_id
+        if caller_id is not None
+        else (message.from_user.id if message.from_user else None)
+    )
     sessions = load_sessions(actor_id=actor_id)
     if not sessions:
         await message.reply_text(q(sc("no accounts saved for your access. use /login")))
@@ -314,12 +318,16 @@ async def start_report_batch(
         parts = [f"{k}:{v}" for k, v in stats["err_counts"].items()]
         err_summary = f"\n{q(sc('errors') + ': ' + esc(', '.join(parts)))}"
 
+    sent_n = stats["sent"]
+    failed_n = stats["failed"]
+    flood_n = stats["flood"]
+
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
-            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
-            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
-            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
+            f"{q(sc('sent') + f': {sent_n}')}\n"
+            f"{q(sc('failed') + f': {failed_n}')}\n"
+            f"{q(sc('floodwaits') + f': {flood_n}')}"
             f"{err_summary}"
         )
     except Exception:
