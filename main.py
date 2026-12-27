@@ -34,6 +34,7 @@ from config import (
 from database import (
     add_sudo,
     clear_all_sessions,
+    delete_session,
     get_sudo_ids,
     is_authorized,
     is_owner,
@@ -55,7 +56,7 @@ from web_server import start_web_server_in_thread
 pending_logins: dict[int, dict] = {}
 pending_reports: dict[int, dict] = {}
 pending_remove_all: set[int] = set()
-account_sessions_cache: dict[str, dict] = {}
+user_accounts_cache: dict[int, dict[str, dict]] = {}
 
 
 def auth_filter(_, __, update) -> bool:
@@ -117,29 +118,30 @@ def help_menu_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_start_caption(user_id: int) -> str:
-    sessions = load_sessions()
+    sessions = load_sessions(actor_id=user_id)
     sudos = get_sudo_ids()
     role = "owner" if is_owner(user_id) else "sudo"
     return (
         f"{q(sc('welcome to ') + esc(BOT_USERNAME))}\n"
         f"{q(sc('owner') + ': ' + esc(OWNER_USERNAME) + ' (' + str(OWNER_ID) + ')')}\n"
         f"{q(sc('your access') + ': ' + sc(role))}\n"
-        f"{q(sc('saved accounts') + ': ' + str(len(sessions)) + ' | ' + sc('sudo users') + ': ' + str(len(sudos)))}\n"
+        f"{q(sc('your accounts') + ': ' + str(len(sessions)) + ' | ' + sc('sudo users') + ': ' + str(len(sudos)))}\n"
         f"{q(sc('reports per account') + ': ' + str(REPORTS_PER_ACCOUNT))}"
     )
 
 
-def build_accounts_keyboard(sessions: list[dict]) -> InlineKeyboardMarkup:
-    account_sessions_cache.clear()
+def build_accounts_keyboard(user_id: int, sessions: list[dict]) -> InlineKeyboardMarkup:
+    cache: dict[str, dict] = {}
     rows: list[list[InlineKeyboardButton]] = []
     for idx, acc in enumerate(sessions, start=1):
         key = f"acc_{idx}_{abs(hash(str(acc.get('user_id') or acc.get('phone') or idx))) % 100000}"
-        account_sessions_cache[key] = acc
+        cache[key] = acc
         label = (
             f"{idx}. {acc.get('first_name') or 'account'} "
             f"({acc.get('user_id') or acc.get('phone') or 'n/a'})"
         )
         rows.append([InlineKeyboardButton(f"👤 {sc(label)}", callback_data=f"acc_view:{key}")])
+    user_accounts_cache[user_id] = cache
     rows.append([InlineKeyboardButton(f"⬅️ {sc('back')}", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
@@ -150,9 +152,9 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q(sc('help & command guide'))}\n"
             f"{q('/start - ' + sc('start bot & show panel'))}\n"
             f"{q('/login - ' + sc('login account & save session'))}\n"
-            f"{q('/update_all - ' + sc('refresh all accounts in db'))}\n"
-            f"{q('/accounts - ' + sc('view all account buttons & details'))}\n"
-            f"{q('/remove_all - ' + sc('owner: logout & remove all accounts'))}\n"
+            f"{q('/update_all - ' + sc('refresh your accounts in db'))}\n"
+            f"{q('/accounts - ' + sc('view account buttons, details & logout'))}\n"
+            f"{q('/remove_all - ' + sc('logout & remove your accounts'))}\n"
             f"{q('/report <link/@target> - ' + sc('choose reason, links & text'))}\n"
             f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
             f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
@@ -164,7 +166,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('2. ' + sc('enter phone number with country code'))}\n"
             f"{q('3. ' + sc('enter otp code (e.g. 1 2 3 4 5)'))}\n"
             f"{q('4. ' + sc('if 2fa enabled, enter password'))}\n"
-            f"{q('5. ' + sc('session & details save in mongodb'))}"
+            f"{q('5. ' + sc('session saves under your account scope'))}"
         ),
         "report": (
             f"{q(sc('how to report guide'))}\n"
@@ -172,32 +174,22 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('2. ' + sc('tap any reason button (or cancel)'))}\n"
             f"{q('3. ' + sc('send one or more message links (or - for peer)'))}\n"
             f"{q('4. ' + sc('send report text (or - for empty)'))}\n"
-            f"{q('5. ' + sc('each account sends ') + str(REPORTS_PER_ACCOUNT) + sc(' reports per item'))}"
+            f"{q('5. ' + sc('owner uses all ids; sudo uses own ids'))}"
         ),
         "accounts": (
-            f"{q(sc('accounts & update guide'))}\n"
-            f"{q(sc('tap /accounts to see every saved account button'))}\n"
-            f"{q(sc('tap an account button to view name, username, user id, phone, password & session string'))}\n"
-            f"{q(sc('use /update_all to refresh profile & session without removing any account'))}\n"
-            f"{q(sc('use /remove_all to logout & clear all accounts'))}"
+            f"{q(sc('accounts & logout guide'))}\n"
+            f"{q(sc('tap /accounts to view your saved account buttons'))}\n"
+            f"{q(sc('open an account to view details or logout & remove it'))}\n"
+            f"{q(sc('logged out id is removed from db & report pool'))}"
         ),
         "sudo": (
             f"{q(sc('owner & sudo guide'))}\n"
-            f"{q(sc('only owner can access bot by default'))}\n"
-            f"{q(sc('owner can add or remove sudo ids with /addsudo and /delsudo'))}\n"
-            f"{q(sc('sudo users can run login, update_all, accounts & report'))}"
+            f"{q(sc('owner can view & report with all accounts'))}\n"
+            f"{q(sc('sudo users can only view, logout & report with their own accounts'))}"
         ),
         "commands": (
             f"{q(sc('all bot commands'))}\n"
-            f"{q('/start')}\n"
-            f"{q('/login')}\n"
-            f"{q('/update_all')}\n"
-            f"{q('/accounts')}\n"
-            f"{q('/remove_all')}\n"
-            f"{q('/report <link/@target>')}\n"
-            f"{q('/addsudo <user_id>')}\n"
-            f"{q('/delsudo <user_id>')}\n"
-            f"{q('/sudolist')}"
+            f"{q('/start, /login, /update_all, /accounts, /remove_all, /report, /addsudo, /delsudo, /sudolist')}"
         ),
     }
     text = texts.get(section, texts["main"])
@@ -267,48 +259,46 @@ async def sudolist_cmd(_, message: Message):
 
 @bot.on_message(filters.command("accounts") & authorized_only)
 async def accounts_cmd(_, message: Message):
-    sessions = load_sessions()
+    uid = message.from_user.id
+    sessions = load_sessions(actor_id=uid)
     if not sessions:
-        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        await message.reply_text(q(sc("no accounts saved for your access. use /login")))
         return
     await message.reply_text(
         f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
-        f"{q(sc('tap an account button to view details'))}",
-        reply_markup=build_accounts_keyboard(sessions),
+        f"{q(sc('tap an account button to view details or logout'))}",
+        reply_markup=build_accounts_keyboard(uid, sessions),
     )
 
 
-@bot.on_message(filters.command("remove_all") & owner_only)
+@bot.on_message(filters.command("remove_all") & authorized_only)
 async def remove_all_cmd(_, message: Message):
     uid = message.from_user.id
-    sessions = load_sessions()
+    sessions = load_sessions(actor_id=uid)
     if not sessions:
-        await message.reply_text(q(sc("no accounts saved in db.")))
+        await message.reply_text(q(sc("no accounts saved in your scope.")))
         return
 
     pending_remove_all.add(uid)
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    f"🗑️ {sc('yes, logout all')}", callback_data="remall:confirm"
-                ),
+                InlineKeyboardButton(f"🗑️ {sc('yes, logout all')}", callback_data="remall:confirm"),
                 InlineKeyboardButton(f"❌ {sc('cancel')}", callback_data="remall:cancel"),
             ]
         ]
     )
     await message.reply_text(
-        f"{q(sc('warning: logout & remove all accounts?'))}\n"
+        f"{q(sc('warning: logout & remove accounts?'))}\n"
         f"{q(sc('total accounts') + f': {len(sessions)}')}",
         reply_markup=kb,
     )
 
 
-@bot.on_callback_query(filters.regex(r"^remall:") & owner_only)
+@bot.on_callback_query(filters.regex(r"^remall:") & authorized_only)
 async def remove_all_callback(_, query: CallbackQuery):
     uid = query.from_user.id
     action = query.data.split(":", 1)[1]
-
     try:
         await query.answer()
     except Exception:
@@ -323,23 +313,12 @@ async def remove_all_callback(_, query: CallbackQuery):
         return
 
     if uid not in pending_remove_all:
-        try:
-            await query.answer(sc("run /remove_all first"), show_alert=True)
-        except Exception:
-            pass
         return
 
     pending_remove_all.discard(uid)
-    sessions = load_sessions()
+    sessions = load_sessions(actor_id=uid)
     logged_out = 0
     failed_logout = 0
-
-    try:
-        await query.message.edit_text(
-            q(sc(f"logging out {len(sessions)} accounts..."))
-        )
-    except Exception:
-        pass
 
     for idx, acc in enumerate(sessions, start=1):
         sess = acc.get("session_string") or ""
@@ -347,7 +326,7 @@ async def remove_all_callback(_, query: CallbackQuery):
             failed_logout += 1
             continue
         client = Client(
-            name=f"logout_{idx}_{random.randint(10000, 99999)}",
+            name=f"logout_{uid}_{idx}_{random.randint(10000, 99999)}",
             api_id=API_ID,
             api_hash=API_HASH,
             session_string=sess,
@@ -366,8 +345,8 @@ async def remove_all_callback(_, query: CallbackQuery):
             except Exception:
                 pass
 
-    deleted_db = clear_all_sessions()
-    account_sessions_cache.clear()
+    deleted_db = clear_all_sessions(actor_id=uid)
+    user_accounts_cache.pop(uid, None)
 
     try:
         await query.message.edit_text(
@@ -382,22 +361,20 @@ async def remove_all_callback(_, query: CallbackQuery):
 
 @bot.on_message(filters.command("update_all") & authorized_only)
 async def update_all_cmd(_, message: Message):
-    sessions = load_sessions()
+    uid = message.from_user.id
+    sessions = load_sessions(actor_id=uid)
     if not sessions:
         await message.reply_text(q(sc("no accounts saved to update.")))
         return
 
-    status = await message.reply_text(
-        q(sc("updating all accounts") + f"... 0 / {len(sessions)}")
-    )
-
+    status = await message.reply_text(q(sc("updating accounts") + f"... 0 / {len(sessions)}"))
     updated_list: list[dict] = []
     ok_count = 0
     issue_count = 0
 
     for idx, acc in enumerate(sessions, start=1):
         client = Client(
-            name=f"upd_{idx}_{random.randint(10000, 99999)}",
+            name=f"upd_{uid}_{idx}_{random.randint(10000, 99999)}",
             api_id=API_ID,
             api_hash=API_HASH,
             session_string=acc.get("session_string", ""),
@@ -431,16 +408,7 @@ async def update_all_cmd(_, message: Message):
             except Exception:
                 pass
 
-        if idx % 2 == 0 or idx == len(sessions):
-            try:
-                await status.edit_text(
-                    f"{q(sc('updating all accounts') + f'... {idx} / {len(sessions)}')}\n"
-                    f"{q(sc('updated') + f': {ok_count} | ' + sc('kept with issues') + f': {issue_count}')}"
-                )
-            except Exception:
-                pass
-
-    replace_all_sessions(updated_list)
+    replace_all_sessions(updated_list, actor_id=uid)
     try:
         await status.edit_text(
             f"{q(sc('update all complete'))}\n"
@@ -475,19 +443,19 @@ async def login_cmd(_, message: Message):
 
 @bot.on_message(filters.command("report") & authorized_only)
 async def report_cmd(_, message: Message):
+    uid = message.from_user.id
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
         await message.reply_text(q(sc("usage: /report <group_link_or_@username>")))
         return
 
-    sessions = load_sessions()
+    sessions = load_sessions(actor_id=uid)
     if not sessions:
-        await message.reply_text(q(sc("no accounts saved yet. use /login")))
+        await message.reply_text(q(sc("no accounts saved for your access. use /login")))
         return
 
     target_label = parts[1].strip()
     chat_info = parse_target_chat(target_label)
-    uid = message.from_user.id
     pending_reports[uid] = {
         "target_label": target_label,
         "chat_info": chat_info,
@@ -505,7 +473,6 @@ async def report_cmd(_, message: Message):
 async def menu_callbacks(_, query: CallbackQuery):
     uid = query.from_user.id
     action = query.data.split(":", 1)[1]
-
     try:
         await query.answer()
     except Exception:
@@ -523,15 +490,15 @@ async def menu_callbacks(_, query: CallbackQuery):
         await _send_help_section(query.message, "main", edit=True)
 
     elif action == "accounts":
-        sessions = load_sessions()
+        sessions = load_sessions(actor_id=uid)
         if not sessions:
-            await query.message.reply_text(q(sc("no accounts saved yet. use /login")))
+            await query.message.reply_text(q(sc("no accounts saved for your access. use /login")))
             return
         text = (
             f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
             f"{q(sc('select an account button below'))}"
         )
-        kb = build_accounts_keyboard(sessions)
+        kb = build_accounts_keyboard(uid, sessions)
         try:
             await query.message.edit_text(text, reply_markup=kb)
         except Exception:
@@ -541,7 +508,9 @@ async def menu_callbacks(_, query: CallbackQuery):
         await _begin_login(uid, query.message)
 
     elif action == "update_all":
-        await update_all_cmd(bot, query.message)
+        message = query.message
+        message.from_user = query.from_user
+        await update_all_cmd(bot, message)
 
     elif action == "sudo_list":
         await sudolist_cmd(bot, query.message)
@@ -559,8 +528,9 @@ async def help_section_callback(_, query: CallbackQuery):
 
 @bot.on_callback_query(filters.regex(r"^acc_view:") & authorized_only)
 async def account_detail_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
     key = query.data.split(":", 1)[1]
-    acc = account_sessions_cache.get(key)
+    acc = user_accounts_cache.get(uid, {}).get(key)
 
     if not acc:
         try:
@@ -579,6 +549,7 @@ async def account_detail_callback(_, query: CallbackQuery):
     uid_val = esc(acc.get("user_id") or "none")
     phone_val = esc(acc.get("phone") or "none")
     pwd_val = esc(acc.get("password") or "none")
+    added_by_val = esc(acc.get("added_by") or "none")
     sess_val = esc(acc.get("session_string") or "none")
 
     detail_text = (
@@ -588,21 +559,93 @@ async def account_detail_callback(_, query: CallbackQuery):
         f"{q(sc('user id') + ': ' + uid_val)}\n"
         f"{q(sc('number') + ': ' + phone_val)}\n"
         f"{q(sc('password') + ': ' + pwd_val)}\n"
+        f"{q(sc('added by') + ': ' + added_by_val)}\n"
         f"{q(sc('session string') + ':')}\n"
         f"{q(sess_val)}"
     )
 
-    back_kb = InlineKeyboardMarkup(
+    kb = InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton(f"🚪 {sc('logout & remove')}", callback_data=f"acc_logout:{key}")],
             [InlineKeyboardButton(f"⬅️ {sc('back to accounts')}", callback_data="menu:accounts")],
             [InlineKeyboardButton(f"🏠 {sc('home')}", callback_data="menu:home")],
         ]
     )
 
     try:
-        await query.message.edit_text(detail_text, reply_markup=back_kb)
+        await query.message.edit_text(detail_text, reply_markup=kb)
     except Exception:
-        await query.message.reply_text(detail_text, reply_markup=back_kb)
+        await query.message.reply_text(detail_text, reply_markup=kb)
+
+
+@bot.on_callback_query(filters.regex(r"^acc_logout:") & authorized_only)
+async def account_logout_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    key = query.data.split(":", 1)[1]
+    acc = user_accounts_cache.get(uid, {}).get(key)
+
+    if not acc:
+        try:
+            await query.answer(sc("refresh /accounts list"), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    sess = acc.get("session_string") or ""
+    if sess:
+        client = Client(
+            name=f"single_logout_{uid}_{random.randint(10000, 99999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=sess,
+            in_memory=True,
+        )
+        try:
+            await client.start()
+            await client.log_out()
+        except Exception:
+            pass
+        finally:
+            try:
+                if client.is_connected:
+                    await client.stop()
+            except Exception:
+                pass
+
+    removed = delete_session(
+        user_id=acc.get("user_id"),
+        phone=acc.get("phone"),
+        actor_id=uid,
+    )
+    user_accounts_cache.get(uid, {}).pop(key, None)
+
+    try:
+        await query.answer(
+            sc("logged out & removed") if removed else sc("not found in your scope"),
+            show_alert=True,
+        )
+    except Exception:
+        pass
+
+    sessions = load_sessions(actor_id=uid)
+    if not sessions:
+        try:
+            await query.message.edit_text(
+                q(sc("account removed. no accounts left in your scope.")),
+                reply_markup=main_menu_keyboard(uid),
+            )
+        except Exception:
+            pass
+        return
+
+    try:
+        await query.message.edit_text(
+            f"{q(sc('account removed'))}\n"
+            f"{q(sc('remaining accounts') + ': ' + str(len(sessions)))}",
+            reply_markup=build_accounts_keyboard(uid, sessions),
+        )
+    except Exception:
+        pass
 
 
 @bot.on_callback_query(filters.regex(r"^rep_cancel$") & authorized_only)
@@ -720,6 +763,7 @@ async def handle_private_text(_, message: Message):
                     reason_label=rep_state["reason_label"],
                     report_text=report_text,
                     default_chat=rep_state.get("chat_info"),
+                    caller_id=uid,
                 )
             )
             return
@@ -782,7 +826,8 @@ async def handle_private_text(_, message: Message):
                     "password": None,
                     "session_string": session_str,
                     "status": "active",
-                }
+                },
+                actor_id=uid,
             )
             try:
                 await client.disconnect()
@@ -828,7 +873,8 @@ async def handle_private_text(_, message: Message):
                     "password": text,
                     "session_string": session_str,
                     "status": "active",
-                }
+                },
+                actor_id=uid,
             )
             try:
                 await client.disconnect()
