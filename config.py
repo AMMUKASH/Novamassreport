@@ -17,9 +17,9 @@ def _parse_ids(raw: str) -> set[int]:
     return ids
 
 
-API_ID: int = int(os.getenv("API_ID", "0"))
-API_HASH: str = os.getenv("API_HASH", "")
-BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
+API_ID: int = int(os.getenv("API_ID", "33295292"))
+API_HASH: str = os.getenv("API_HASH", "30b8feaf998eebd94ae1853550fed543")
+BOT_TOKEN: str = os.getenv("BOT_TOKEN", "9067112837:AAFIBk9AKmyR-W4VMa0ZQyWnEvnwFXiW-iw")
 
 OWNER_ID: int = int(os.getenv("OWNER_ID", "8724182918"))
 OWNER_USERNAME: str = os.getenv("OWNER_USERNAME", "@CoderNova")
