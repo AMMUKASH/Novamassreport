@@ -23,7 +23,7 @@ BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 
 OWNER_ID: int = int(os.getenv("OWNER_ID", "8724182918"))
 OWNER_USERNAME: str = os.getenv("OWNER_USERNAME", "@CoderNova")
-BOT_USERNAME: str = os.getenv("BOT_USERNAME", "@Novamssbot")
+BOT_USERNAME: str = os.getenv("BOT_USERNAME", "@Novamassreportbot")
 
 MONGO_URI: str = os.getenv("MONGO_URI", "")
 MONGO_DB_NAME: str = os.getenv("MONGO_DB_NAME", "nova_bot")
