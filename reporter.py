@@ -28,7 +28,7 @@ from config import (
     REPORTS_PER_ACCOUNT,
 )
 from database import load_sessions
-from reasons import build_report_request
+from reasons import TAKEDOWN_MODES, build_report_request
 from typography import esc, q, sc
 
 _ACTIVE_BATCHES: dict[str, asyncio.Event] = {}
@@ -92,7 +92,7 @@ def parse_message_links(raw_text: str, default_chat: dict[str, Any] | None) -> l
 
 
 async def _warm_dialog_peer(client: Client, target_chat_id: int | None = None):
-    async for dialog in client.get_dialogs(limit=200):
+    async for dialog in client.get_dialogs(limit=50):
         chat = dialog.chat
         if target_chat_id is not None and chat.id == target_chat_id:
             return await client.resolve_peer(chat.id)
@@ -173,6 +173,7 @@ async def start_report_batch(
     report_text: str,
     default_chat: dict[str, Any] | None = None,
     caller_id: int | None = None,
+    takedown_mode: str | None = None,
 ) -> None:
     actor_id = (
         caller_id
@@ -192,10 +193,12 @@ async def start_report_batch(
         [[InlineKeyboardButton(f"🛑 {sc('cancel batch')}", callback_data=f"batch_cancel:{batch_id}")]]
     )
 
+    mode_label = TAKEDOWN_MODES.get(takedown_mode or "", "Standard")
     total_planned = len(sessions) * len(msg_items) * REPORTS_PER_ACCOUNT
     status_msg = await message.reply_text(
         f"{q(sc('batch started') + f' ({batch_id})')}\n"
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
+        f"{q(sc('type') + ': ' + esc(mode_label))}\n"
         f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
         f"{q(sc('accounts') + f': {len(sessions)} | ' + sc('planned') + f': {total_planned}')}",
         reply_markup=cancel_kb,
@@ -229,6 +232,8 @@ async def start_report_batch(
                 api_hash=API_HASH,
                 session_string=acc.get("session_string", ""),
                 in_memory=True,
+                no_updates=True,
+                sleep_threshold=5,
             )
             try:
                 await client.start()
@@ -255,7 +260,13 @@ async def start_report_batch(
                                 stats["cancelled"] = True
                             break
 
-                        req = build_report_request(peer, msg_ids, reason_key, report_text)
+                        req = build_report_request(
+                            peer,
+                            msg_ids,
+                            reason_key,
+                            report_text,
+                            takedown_mode=takedown_mode,
+                        )
                         try:
                             await client.invoke(req)
                             async with stats_lock:
@@ -264,7 +275,7 @@ async def start_report_batch(
                             async with stats_lock:
                                 stats["flood"] += 1
                                 _record_err(f"FLOOD_WAIT_{fw.value}", 1)
-                            await asyncio.sleep(min(float(fw.value), 60.0))
+                            await asyncio.sleep(min(float(fw.value), 12.0))
                         except RPCError as e:
                             async with stats_lock:
                                 stats["failed"] += 1
@@ -291,7 +302,7 @@ async def start_report_batch(
 
     async def progress_updater() -> None:
         while not cancel_event.is_set():
-            await asyncio.sleep(5)
+            await asyncio.sleep(1.5)
             line = (
                 f"{sc('sent')}: {stats['sent']} | "
                 f"{sc('failed')}: {stats['failed']} | "
@@ -325,6 +336,7 @@ async def start_report_batch(
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
+            f"{q(sc('type') + ': ' + esc(mode_label))}\n"
             f"{q(sc('sent') + f': {sent_n}')}\n"
             f"{q(sc('failed') + f': {failed_n}')}\n"
             f"{q(sc('floodwaits') + f': {flood_n}')}"
