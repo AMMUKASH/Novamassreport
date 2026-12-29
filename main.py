@@ -43,7 +43,7 @@ from database import (
     replace_all_sessions,
     upsert_session,
 )
-from reasons import REASON_LABELS, build_report_keyboard
+from reasons import REASON_LABELS, TAKEDOWN_MODES, build_report_keyboard
 from reporter import (
     cancel_active_batch,
     parse_message_links,
@@ -171,7 +171,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
         "report": (
             f"{q(sc('how to report guide'))}\n"
             f"{q('1. ' + sc('send /report with group/channel link or @username'))}\n"
-            f"{q('2. ' + sc('tap any reason button (or cancel)'))}\n"
+            f"{q('2. ' + sc('choose takedown mode & reason button (or cancel)'))}\n"
             f"{q('3. ' + sc('send one or more message links (or - for peer)'))}\n"
             f"{q('4. ' + sc('send report text (or - for empty)'))}\n"
             f"{q('5. ' + sc('owner uses all ids; sudo uses own ids'))}"
@@ -459,12 +459,13 @@ async def report_cmd(_, message: Message):
     pending_reports[uid] = {
         "target_label": target_label,
         "chat_info": chat_info,
+        "takedown_mode": None,
         "step": "choosing_reason",
     }
 
     await message.reply_text(
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
-        f"{q(sc('choose report reason:'))}",
+        f"{q(sc('choose takedown mode or report reason:'))}",
         reply_markup=build_report_keyboard(),
     )
 
@@ -675,6 +676,37 @@ async def active_batch_cancel_callback(_, query: CallbackQuery):
         pass
 
 
+@bot.on_callback_query(filters.regex(r"^rep_mode:") & authorized_only)
+async def report_mode_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    rep_state = pending_reports.get(uid)
+    if not rep_state:
+        try:
+            await query.answer(sc("send /report <group_link> first"), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    mode_key = query.data.split(":", 1)[1]
+    rep_state["takedown_mode"] = mode_key
+    mode_label = TAKEDOWN_MODES.get(mode_key, mode_key)
+
+    try:
+        await query.answer(mode_label)
+    except Exception:
+        pass
+
+    try:
+        await query.message.edit_text(
+            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
+            f"{q(sc('type') + ': ' + esc(mode_label))}\n"
+            f"{q(sc('choose report reason:'))}",
+            reply_markup=build_report_keyboard(selected_mode=mode_key),
+        )
+    except Exception:
+        pass
+
+
 @bot.on_callback_query(filters.regex(r"^rep_reason:") & authorized_only)
 async def report_reason_callback(_, query: CallbackQuery):
     uid = query.from_user.id
@@ -688,10 +720,13 @@ async def report_reason_callback(_, query: CallbackQuery):
 
     reason_key = query.data.split(":", 1)[1]
     reason_label = REASON_LABELS.get(reason_key, "Other")
+    mode_key = rep_state.get("takedown_mode")
+    mode_label = TAKEDOWN_MODES.get(mode_key or "", "Standard")
 
     pending_reports[uid] = {
         "target_label": rep_state["target_label"],
         "chat_info": rep_state["chat_info"],
+        "takedown_mode": mode_key,
         "reason_key": reason_key,
         "reason_label": reason_label,
         "step": "awaiting_msg_links",
@@ -704,6 +739,7 @@ async def report_reason_callback(_, query: CallbackQuery):
 
     prompt_text = (
         f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
+        f"{q(sc('type') + ': ' + esc(mode_label))}\n"
         f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
         f"{q(sc('send chat/message links (one or many, or - for peer)'))}"
     )
@@ -764,6 +800,7 @@ async def handle_private_text(_, message: Message):
                     report_text=report_text,
                     default_chat=rep_state.get("chat_info"),
                     caller_id=uid,
+                    takedown_mode=rep_state.get("takedown_mode"),
                 )
             )
             return
