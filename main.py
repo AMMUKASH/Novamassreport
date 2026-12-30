@@ -43,7 +43,13 @@ from database import (
     replace_all_sessions,
     upsert_session,
 )
-from reasons import REASON_LABELS, TAKEDOWN_MODES, build_report_keyboard
+from reasons import (
+    REASON_LABELS,
+    TARGET_TYPES,
+    build_report_keyboard,
+    build_target_type_keyboard,
+    is_peer_only_target,
+)
 from reporter import (
     cancel_active_batch,
     parse_message_links,
@@ -155,7 +161,7 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
             f"{q('/update_all - ' + sc('refresh your accounts in db'))}\n"
             f"{q('/accounts - ' + sc('view account buttons, details & logout'))}\n"
             f"{q('/remove_all - ' + sc('logout & remove your accounts'))}\n"
-            f"{q('/report <link/@target> - ' + sc('choose reason, links & text'))}\n"
+            f"{q('/report <link/@target> - ' + sc('choose target, reason & text'))}\n"
             f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
             f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
             f"{q('/sudolist - ' + sc('view sudo users'))}"
@@ -170,11 +176,11 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
         ),
         "report": (
             f"{q(sc('how to report guide'))}\n"
-            f"{q('1. ' + sc('send /report with group/channel link or @username'))}\n"
-            f"{q('2. ' + sc('choose takedown mode & reason button (or cancel)'))}\n"
-            f"{q('3. ' + sc('send one or more message links (or - for peer)'))}\n"
-            f"{q('4. ' + sc('send report text (or - for empty)'))}\n"
-            f"{q('5. ' + sc('owner uses all ids; sudo uses own ids'))}"
+            f"{q('1. ' + sc('send /report <target>'))}\n"
+            f"{q('2. ' + sc('choose group, channel, account or bot'))}\n"
+            f"{q('3. ' + sc('choose report reason'))}\n"
+            f"{q('4. ' + sc('group/channel: send post links then text'))}\n"
+            f"{q('5. ' + sc('account/bot: direct report text (no post link)'))}"
         ),
         "accounts": (
             f"{q(sc('accounts & logout guide'))}\n"
@@ -446,7 +452,7 @@ async def report_cmd(_, message: Message):
     uid = message.from_user.id
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.reply_text(q(sc("usage: /report <group_link_or_@username>")))
+        await message.reply_text(q(sc("usage: /report <link_or_@username_or_id>")))
         return
 
     sessions = load_sessions(actor_id=uid)
@@ -459,14 +465,14 @@ async def report_cmd(_, message: Message):
     pending_reports[uid] = {
         "target_label": target_label,
         "chat_info": chat_info,
-        "takedown_mode": None,
-        "step": "choosing_reason",
+        "target_type": None,
+        "step": "choosing_target",
     }
 
     await message.reply_text(
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
-        f"{q(sc('choose takedown mode or report reason:'))}",
-        reply_markup=build_report_keyboard(),
+        f"{q(sc('select target type:'))}",
+        reply_markup=build_target_type_keyboard(),
     )
 
 
@@ -660,6 +666,24 @@ async def report_cancel_callback(_, query: CallbackQuery):
         pass
 
 
+@bot.on_callback_query(filters.regex(r"^rep_back_target$") & authorized_only)
+async def report_back_target_callback(_, query: CallbackQuery):
+    uid = query.from_user.id
+    rep_state = pending_reports.get(uid)
+    if not rep_state:
+        return
+    rep_state["step"] = "choosing_target"
+    try:
+        await query.answer()
+        await query.message.edit_text(
+            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
+            f"{q(sc('select target type:'))}",
+            reply_markup=build_target_type_keyboard(),
+        )
+    except Exception:
+        pass
+
+
 @bot.on_callback_query(filters.regex(r"^batch_cancel:") & authorized_only)
 async def active_batch_cancel_callback(_, query: CallbackQuery):
     batch_id = query.data.split(":", 1)[1]
@@ -676,32 +700,36 @@ async def active_batch_cancel_callback(_, query: CallbackQuery):
         pass
 
 
-@bot.on_callback_query(filters.regex(r"^rep_mode:") & authorized_only)
-async def report_mode_callback(_, query: CallbackQuery):
+@bot.on_callback_query(filters.regex(r"^rep_target:") & authorized_only)
+async def report_target_callback(_, query: CallbackQuery):
     uid = query.from_user.id
     rep_state = pending_reports.get(uid)
     if not rep_state:
         try:
-            await query.answer(sc("send /report <group_link> first"), show_alert=True)
+            await query.answer(sc("send /report <target> first"), show_alert=True)
         except Exception:
             pass
         return
 
-    mode_key = query.data.split(":", 1)[1]
-    rep_state["takedown_mode"] = mode_key
-    mode_label = TAKEDOWN_MODES.get(mode_key, mode_key)
+    target_type = query.data.split(":", 1)[1]
+    if target_type not in TARGET_TYPES:
+        return
+
+    rep_state["target_type"] = target_type
+    rep_state["step"] = "choosing_reason"
+    icon, sc_name = TARGET_TYPES[target_type]
 
     try:
-        await query.answer(mode_label)
+        await query.answer(f"{icon} {sc_name}")
     except Exception:
         pass
 
     try:
         await query.message.edit_text(
             f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-            f"{q(sc('type') + ': ' + esc(mode_label))}\n"
+            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
             f"{q(sc('choose report reason:'))}",
-            reply_markup=build_report_keyboard(selected_mode=mode_key),
+            reply_markup=build_report_keyboard(selected_target=target_type),
         )
     except Exception:
         pass
@@ -713,36 +741,42 @@ async def report_reason_callback(_, query: CallbackQuery):
     rep_state = pending_reports.get(uid)
     if not rep_state:
         try:
-            await query.answer(sc("send /report <group_link> first"), show_alert=True)
+            await query.answer(sc("send /report <target> first"), show_alert=True)
         except Exception:
             pass
         return
 
     reason_key = query.data.split(":", 1)[1]
     reason_label = REASON_LABELS.get(reason_key, "Other")
-    mode_key = rep_state.get("takedown_mode")
-    mode_label = TAKEDOWN_MODES.get(mode_key or "", "Standard")
+    target_type = rep_state.get("target_type") or "group"
+    icon, sc_name = TARGET_TYPES.get(target_type, ("👥", "ɢʀᴏᴜᴩ"))
 
-    pending_reports[uid] = {
-        "target_label": rep_state["target_label"],
-        "chat_info": rep_state["chat_info"],
-        "takedown_mode": mode_key,
-        "reason_key": reason_key,
-        "reason_label": reason_label,
-        "step": "awaiting_msg_links",
-    }
+    rep_state["reason_key"] = reason_key
+    rep_state["reason_label"] = reason_label
 
     try:
         await query.answer(sc(f"selected: {reason_label}"))
     except Exception:
         pass
 
-    prompt_text = (
-        f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-        f"{q(sc('type') + ': ' + esc(mode_label))}\n"
-        f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
-        f"{q(sc('send chat/message links (one or many, or - for peer)'))}"
-    )
+    if is_peer_only_target(target_type):
+        rep_state["msg_items"] = [{"chat": rep_state["chat_info"], "msg_id": None}]
+        rep_state["step"] = "awaiting_report_text"
+        prompt_text = (
+            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
+            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
+            f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
+            f"{q(sc('send report text now (or - for empty)'))}"
+        )
+    else:
+        rep_state["step"] = "awaiting_msg_links"
+        prompt_text = (
+            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
+            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
+            f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
+            f"{q(sc('send post/message links (one or many, or - for peer)'))}"
+        )
+
     try:
         await query.message.edit_text(prompt_text)
     except Exception:
@@ -794,13 +828,13 @@ async def handle_private_text(_, message: Message):
                 start_report_batch(
                     message=message,
                     target_label=rep_state["target_label"],
-                    msg_items=rep_state["msg_items"],
+                    msg_items=rep_state.get("msg_items") or [{"chat": rep_state["chat_info"], "msg_id": None}],
                     reason_key=rep_state["reason_key"],
                     reason_label=rep_state["reason_label"],
                     report_text=report_text,
                     default_chat=rep_state.get("chat_info"),
                     caller_id=uid,
-                    takedown_mode=rep_state.get("takedown_mode"),
+                    target_type=rep_state.get("target_type") or "group",
                 )
             )
             return
