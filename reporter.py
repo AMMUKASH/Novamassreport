@@ -205,7 +205,11 @@ async def start_report_batch(
 
     icon, sc_name = TARGET_TYPES.get(target_type or "group", ("👥", "ɢʀᴏᴜᴩ"))
     mode_label = f"{icon} {sc_name}"
-    effective_items = [{"chat": default_chat, "msg_id": None}] if is_peer_only_target(target_type) else msg_items
+    effective_items = (
+        [{"chat": default_chat, "msg_id": None}]
+        if is_peer_only_target(target_type)
+        else msg_items
+    )
     total_planned = len(sessions) * len(effective_items) * REPORTS_PER_ACCOUNT
 
     status_msg = await message.reply_text(
@@ -250,7 +254,6 @@ async def start_report_batch(
     def _record_err(key: str, count: int = 1) -> None:
         stats["err_counts"][key] = stats["err_counts"].get(key, 0) + count
 
-    # Start clients
     active_clients: list[tuple[int, Client]] = []
     for i, c in enumerate(clients, start=1):
         try:
@@ -265,7 +268,6 @@ async def start_report_batch(
         await status_msg.edit_text(q(sc("failed to start any account session.")))
         return
 
-    # Peer cache per client index
     peer_cache: dict[tuple[int, str], tuple[Any, str | None]] = {}
 
     async def get_cached_peer(client_idx: int, client: Client, chat_info: dict[str, Any] | None):
@@ -274,7 +276,6 @@ async def start_report_batch(
             peer_cache[key] = await _ensure_peer(client, chat_info, target_type=target_type)
         return peer_cache[key]
 
-    # Build round-robin queue: 1 report per account per round, paced at 1 every REPORT_INTERVAL_SECONDS
     queue: list[tuple[int, Client, dict[str, Any]]] = []
     for _ in range(REPORTS_PER_ACCOUNT):
         for item in effective_items:
@@ -314,7 +315,11 @@ async def start_report_batch(
                 _record_err(peer_err or "PEER_UNRESOLVED", 1)
             else:
                 msg_id = item.get("msg_id")
-                msg_ids = [msg_id] if (isinstance(msg_id, int) and not is_peer_only_target(target_type)) else None
+                msg_ids = (
+                    [msg_id]
+                    if (isinstance(msg_id, int) and not is_peer_only_target(target_type))
+                    else None
+                )
                 req = build_report_request(
                     peer,
                     msg_ids,
@@ -354,13 +359,17 @@ async def start_report_batch(
         parts = [f"{k}:{v}" for k, v in stats["err_counts"].items()]
         err_summary = f"\n{q(sc('errors') + ': ' + esc(', '.join(parts)))}"
 
+    sent_n = stats["sent"]
+    failed_n = stats["failed"]
+    flood_n = stats["flood"]
+
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
             f"{q(sc('type') + ': ' + esc(mode_label))}\n"
-            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
-            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
-            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
+            f"{q(sc('sent') + f': {sent_n}')}\n"
+            f"{q(sc('failed') + f': {failed_n}')}\n"
+            f"{q(sc('floodwaits') + f': {flood_n}')}"
             f"{err_summary}"
         )
     except Exception:
