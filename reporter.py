@@ -21,7 +21,7 @@ from config import (
     REPORT_INTERVAL_SECONDS,
     REPORTS_PER_ACCOUNT,
 )
-from database import load_sessions
+from database import delete_session, load_sessions
 from reasons import TARGET_TYPES, build_report_request, is_peer_only_target
 from typography import esc, q, sc
 
@@ -211,37 +211,16 @@ async def start_report_batch(
         else msg_items
     )
     total_planned = len(sessions) * len(effective_items) * REPORTS_PER_ACCOUNT
+    wait_seconds = max(3.0, float(REPORT_INTERVAL_SECONDS))
 
     status_msg = await message.reply_text(
         f"{q(sc('batch started') + f' ({batch_id})')}\n"
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
         f"{q(sc('type') + ': ' + esc(mode_label))}\n"
         f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
-        f"{q(sc('pacing') + f': 1/{REPORT_INTERVAL_SECONDS:g}s | ' + sc('planned') + f': {total_planned}')}",
+        f"{q(sc('pacing') + f': 1/{wait_seconds:g}s | ' + sc('planned') + f': {total_planned}')}",
         reply_markup=cancel_kb,
     )
-
-    clients: list[Client] = []
-    for idx, acc in enumerate(sessions, start=1):
-        sess = acc.get("session_string") or ""
-        if not sess:
-            continue
-        clients.append(
-            Client(
-                name=f"rep_{batch_id}_{idx}_{random.randint(1000, 9999)}",
-                api_id=API_ID,
-                api_hash=API_HASH,
-                session_string=sess,
-                in_memory=True,
-                no_updates=True,
-                sleep_threshold=5,
-            )
-        )
-
-    if not clients:
-        _ACTIVE_BATCHES.pop(batch_id, None)
-        await status_msg.edit_text(q(sc("no valid session strings found.")))
-        return
 
     stats: dict[str, Any] = {
         "sent": 0,
@@ -249,23 +228,60 @@ async def start_report_batch(
         "flood": 0,
         "cancelled": False,
         "err_counts": {},
+        "dead_removed": [],
     }
 
     def _record_err(key: str, count: int = 1) -> None:
         stats["err_counts"][key] = stats["err_counts"].get(key, 0) + count
 
-    active_clients: list[tuple[int, Client]] = []
-    for i, c in enumerate(clients, start=1):
+    active_clients: list[tuple[int, dict[str, Any], Client]] = []
+    for i, acc in enumerate(sessions, start=1):
+        sess = acc.get("session_string") or ""
+        if not sess:
+            continue
+        c = Client(
+            name=f"rep_{batch_id}_{i}_{random.randint(1000, 9999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=sess,
+            in_memory=True,
+            no_updates=True,
+            sleep_threshold=5,
+        )
         try:
             await c.start()
-            active_clients.append((i, c))
+            active_clients.append((i, acc, c))
         except Exception as e:
+            err_name = getattr(e, "NAME", None) or type(e).__name__
             stats["failed"] += 1
-            _record_err(f"START_{type(e).__name__}", 1)
+            _record_err(f"START_{err_name}", 1)
+
+            if (
+                "AUTH_KEY_UNREGISTERED" in str(err_name).upper()
+                or "AUTHKEYUNREGISTERED" in type(e).__name__.upper()
+            ):
+                uid_acc = acc.get("user_id")
+                phone_acc = acc.get("phone")
+                removed = delete_session(
+                    user_id=uid_acc,
+                    phone=phone_acc,
+                    actor_id=actor_id,
+                )
+                label = str(uid_acc or phone_acc or f"acc_{i}")
+                if removed:
+                    stats["dead_removed"].append(label)
+                try:
+                    if c.is_connected:
+                        await c.stop()
+                except Exception:
+                    pass
 
     if not active_clients:
         _ACTIVE_BATCHES.pop(batch_id, None)
-        await status_msg.edit_text(q(sc("failed to start any account session.")))
+        dead_msg = ""
+        if stats["dead_removed"]:
+            dead_msg = f"\n{q(sc('removed dead sessions') + ': ' + esc(', '.join(stats['dead_removed'])))}"
+        await status_msg.edit_text(q(sc("failed to start any account session.")) + dead_msg)
         return
 
     peer_cache: dict[tuple[int, str], tuple[Any, str | None]] = {}
@@ -279,12 +295,12 @@ async def start_report_batch(
     queue: list[tuple[int, Client, dict[str, Any]]] = []
     for _ in range(REPORTS_PER_ACCOUNT):
         for item in effective_items:
-            for client_idx, client in active_clients:
+            for client_idx, _, client in active_clients:
                 queue.append((client_idx, client, item))
 
     async def progress_updater() -> None:
         while not cancel_event.is_set():
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(3.0)
             line = (
                 f"{sc('sent')}: {stats['sent']} | "
                 f"{sc('failed')}: {stats['failed']} | "
@@ -299,10 +315,9 @@ async def start_report_batch(
                 pass
 
     updater_task = asyncio.create_task(progress_updater())
-    interval = max(0.2, float(REPORT_INTERVAL_SECONDS))
 
     try:
-        for client_idx, client, item in queue:
+        for idx_step, (client_idx, client, item) in enumerate(queue):
             if cancel_event.is_set():
                 stats["cancelled"] = True
                 break
@@ -338,15 +353,18 @@ async def start_report_batch(
                     stats["failed"] += 1
                     _record_err(str(e.NAME or e.CODE or type(e).__name__), 1)
 
-            elapsed = time.monotonic() - tick_start
-            remain = interval - elapsed
-            if remain > 0 and not cancel_event.is_set():
-                await asyncio.sleep(remain)
+            if idx_step < len(queue) - 1 and not cancel_event.is_set():
+                elapsed = time.monotonic() - tick_start
+                remain = wait_seconds - elapsed
+                if remain > 0:
+                    await asyncio.sleep(remain)
+                else:
+                    await asyncio.sleep(3.0)
     finally:
         cancel_event.set()
         updater_task.cancel()
         _ACTIVE_BATCHES.pop(batch_id, None)
-        for _, c in active_clients:
+        for _, _, c in active_clients:
             try:
                 if c.is_connected:
                     await c.stop()
@@ -358,6 +376,10 @@ async def start_report_batch(
     if stats["err_counts"]:
         parts = [f"{k}:{v}" for k, v in stats["err_counts"].items()]
         err_summary = f"\n{q(sc('errors') + ': ' + esc(', '.join(parts)))}"
+
+    dead_summary = ""
+    if stats["dead_removed"]:
+        dead_summary = f"\n{q(sc('removed dead sessions') + ': ' + esc(', '.join(stats['dead_removed'])))}"
 
     sent_n = stats["sent"]
     failed_n = stats["failed"]
@@ -371,6 +393,7 @@ async def start_report_batch(
             f"{q(sc('failed') + f': {failed_n}')}\n"
             f"{q(sc('floodwaits') + f': {flood_n}')}"
             f"{err_summary}"
+            f"{dead_summary}"
         )
     except Exception:
         pass
