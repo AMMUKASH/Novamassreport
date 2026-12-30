@@ -32,16 +32,16 @@ START_IMG_URL: str = os.getenv("START_IMG_URL", "https://files.catbox.moe/rk54x0
 
 REPORTS_PER_ACCOUNT: int = int(os.getenv("REPORTS_PER_ACCOUNT", "50"))
 MAX_CONCURRENT_ACCOUNTS: int = int(os.getenv("MAX_CONCURRENT_ACCOUNTS", "1"))
-REPORT_INTERVAL_SECONDS: float = float(os.getenv("REPORT_INTERVAL_SECONDS", "2.0"))
+REPORT_INTERVAL_SECONDS: float = float(os.getenv("REPORT_INTERVAL_SECONDS", "3.0"))
 
-MIN_REPORT_DELAY: float = float(os.getenv("MIN_REPORT_DELAY", "2.0"))
-MAX_REPORT_DELAY: float = float(os.getenv("MAX_REPORT_DELAY", "2.0"))
+MIN_REPORT_DELAY: float = float(os.getenv("MIN_REPORT_DELAY", "3.0"))
+MAX_REPORT_DELAY: float = float(os.getenv("MAX_REPORT_DELAY", "3.0"))
 LONG_PAUSE_EVERY: int = int(os.getenv("LONG_PAUSE_EVERY", "0"))
 LONG_PAUSE_MIN: float = float(os.getenv("LONG_PAUSE_MIN", "0.0"))
 LONG_PAUSE_MAX: float = float(os.getenv("LONG_PAUSE_MAX", "0.0"))
 
-INTER_LINK_MIN_DELAY: float = float(os.getenv("INTER_LINK_MIN_DELAY", "2.0"))
-INTER_LINK_MAX_DELAY: float = float(os.getenv("INTER_LINK_MAX_DELAY", "2.0"))
+INTER_LINK_MIN_DELAY: float = float(os.getenv("INTER_LINK_MIN_DELAY", "3.0"))
+INTER_LINK_MAX_DELAY: float = float(os.getenv("INTER_LINK_MAX_DELAY", "3.0"))
 
 INITIAL_SUDO_IDS: set[int] = _parse_ids(os.getenv("SUDO_IDS", ""))
 PORT: int = int(os.getenv("PORT", "10000"))
