@@ -1,6 +1,7 @@
 import asyncio
 import random
 import re
+import time
 import uuid
 from typing import Any
 from pyrogram import Client
@@ -17,18 +18,11 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from config import (
     API_HASH,
     API_ID,
-    INTER_LINK_MAX_DELAY,
-    INTER_LINK_MIN_DELAY,
-    LONG_PAUSE_EVERY,
-    LONG_PAUSE_MAX,
-    LONG_PAUSE_MIN,
-    MAX_CONCURRENT_ACCOUNTS,
-    MAX_REPORT_DELAY,
-    MIN_REPORT_DELAY,
+    REPORT_INTERVAL_SECONDS,
     REPORTS_PER_ACCOUNT,
 )
 from database import load_sessions
-from reasons import TAKEDOWN_MODES, build_report_request
+from reasons import TARGET_TYPES, build_report_request, is_peer_only_target
 from typography import esc, q, sc
 
 _ACTIVE_BATCHES: dict[str, asyncio.Event] = {}
@@ -44,6 +38,11 @@ def cancel_active_batch(batch_id: str) -> bool:
 
 def parse_target_chat(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
+
+    if text.isdigit():
+        return {"type": "user_id", "user_id": int(text), "raw": text}
+
+    open_id_match = re.search(r"(?:https?://)?t\.me/([A-Za-z0-9_]+)/(\d+)$", text)
     invite_match = re.search(r"(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", text)
     if invite_match:
         return {
@@ -66,6 +65,8 @@ def parse_target_chat(raw: str) -> dict[str, Any]:
         return {"type": "public", "username": username, "msg_id": msg_id, "raw": text}
 
     username = text.lstrip("@")
+    if open_id_match:
+        username = open_id_match.group(1)
     return {"type": "public", "username": username, "msg_id": None, "raw": text}
 
 
@@ -102,12 +103,19 @@ async def _warm_dialog_peer(client: Client, target_chat_id: int | None = None):
 
 
 async def _ensure_peer(
-    client: Client, chat_info: dict[str, Any] | None
+    client: Client, chat_info: dict[str, Any] | None, target_type: str | None = None
 ) -> tuple[Any, str | None]:
     if not chat_info:
         return None, "NO_CHAT_INFO"
 
     ctype = chat_info.get("type")
+
+    if ctype == "user_id":
+        uid = chat_info.get("user_id")
+        try:
+            return await client.resolve_peer(uid), None
+        except RPCError as e:
+            return None, e.NAME or "USER_ID_UNRESOLVED"
 
     if ctype == "invite":
         invite_hash = chat_info.get("invite_hash")
@@ -152,6 +160,8 @@ async def _ensure_peer(
     try:
         return await client.resolve_peer(username), None
     except RPCError:
+        if is_peer_only_target(target_type):
+            return None, "PEER_UNRESOLVED"
         try:
             chat = await client.join_chat(username)
             return await client.resolve_peer(chat.id), None
@@ -173,7 +183,7 @@ async def start_report_batch(
     report_text: str,
     default_chat: dict[str, Any] | None = None,
     caller_id: int | None = None,
-    takedown_mode: str | None = None,
+    target_type: str | None = "group",
 ) -> None:
     actor_id = (
         caller_id
@@ -193,116 +203,87 @@ async def start_report_batch(
         [[InlineKeyboardButton(f"🛑 {sc('cancel batch')}", callback_data=f"batch_cancel:{batch_id}")]]
     )
 
-    mode_label = TAKEDOWN_MODES.get(takedown_mode or "", "Standard")
-    total_planned = len(sessions) * len(msg_items) * REPORTS_PER_ACCOUNT
+    icon, sc_name = TARGET_TYPES.get(target_type or "group", ("👥", "ɢʀᴏᴜᴩ"))
+    mode_label = f"{icon} {sc_name}"
+    effective_items = [{"chat": default_chat, "msg_id": None}] if is_peer_only_target(target_type) else msg_items
+    total_planned = len(sessions) * len(effective_items) * REPORTS_PER_ACCOUNT
+
     status_msg = await message.reply_text(
         f"{q(sc('batch started') + f' ({batch_id})')}\n"
         f"{q(sc('target') + ': ' + esc(target_label))}\n"
         f"{q(sc('type') + ': ' + esc(mode_label))}\n"
         f"{q(sc('reason') + ': ' + esc(reason_label))}\n"
-        f"{q(sc('accounts') + f': {len(sessions)} | ' + sc('planned') + f': {total_planned}')}",
+        f"{q(sc('pacing') + f': 1/{REPORT_INTERVAL_SECONDS:g}s | ' + sc('planned') + f': {total_planned}')}",
         reply_markup=cancel_kb,
     )
 
-    sem = asyncio.Semaphore(max(1, MAX_CONCURRENT_ACCOUNTS))
-    stats_lock = asyncio.Lock()
+    clients: list[Client] = []
+    for idx, acc in enumerate(sessions, start=1):
+        sess = acc.get("session_string") or ""
+        if not sess:
+            continue
+        clients.append(
+            Client(
+                name=f"rep_{batch_id}_{idx}_{random.randint(1000, 9999)}",
+                api_id=API_ID,
+                api_hash=API_HASH,
+                session_string=sess,
+                in_memory=True,
+                no_updates=True,
+                sleep_threshold=5,
+            )
+        )
+
+    if not clients:
+        _ACTIVE_BATCHES.pop(batch_id, None)
+        await status_msg.edit_text(q(sc("no valid session strings found.")))
+        return
+
     stats: dict[str, Any] = {
         "sent": 0,
         "failed": 0,
         "flood": 0,
         "cancelled": False,
-        "last_err": "",
         "err_counts": {},
     }
 
     def _record_err(key: str, count: int = 1) -> None:
-        stats["last_err"] = key
         stats["err_counts"][key] = stats["err_counts"].get(key, 0) + count
 
-    async def worker(idx: int, acc: dict[str, Any]) -> None:
-        async with sem:
-            if cancel_event.is_set():
-                async with stats_lock:
-                    stats["cancelled"] = True
-                return
+    # Start clients
+    active_clients: list[tuple[int, Client]] = []
+    for i, c in enumerate(clients, start=1):
+        try:
+            await c.start()
+            active_clients.append((i, c))
+        except Exception as e:
+            stats["failed"] += 1
+            _record_err(f"START_{type(e).__name__}", 1)
 
-            client = Client(
-                name=f"rep_{batch_id}_{idx}_{random.randint(1000, 9999)}",
-                api_id=API_ID,
-                api_hash=API_HASH,
-                session_string=acc.get("session_string", ""),
-                in_memory=True,
-                no_updates=True,
-                sleep_threshold=5,
-            )
-            try:
-                await client.start()
-                for item in msg_items:
-                    if cancel_event.is_set():
-                        async with stats_lock:
-                            stats["cancelled"] = True
-                        break
+    if not active_clients:
+        _ACTIVE_BATCHES.pop(batch_id, None)
+        await status_msg.edit_text(q(sc("failed to start any account session.")))
+        return
 
-                    chat_info = item.get("chat") or default_chat
-                    peer, peer_err = await _ensure_peer(client, chat_info)
-                    if peer is None:
-                        async with stats_lock:
-                            stats["failed"] += REPORTS_PER_ACCOUNT
-                            _record_err(peer_err or "PEER_UNRESOLVED", REPORTS_PER_ACCOUNT)
-                        continue
+    # Peer cache per client index
+    peer_cache: dict[tuple[int, str], tuple[Any, str | None]] = {}
 
-                    msg_id = item.get("msg_id")
-                    msg_ids = [msg_id] if isinstance(msg_id, int) else None
+    async def get_cached_peer(client_idx: int, client: Client, chat_info: dict[str, Any] | None):
+        key = (client_idx, str(chat_info))
+        if key not in peer_cache:
+            peer_cache[key] = await _ensure_peer(client, chat_info, target_type=target_type)
+        return peer_cache[key]
 
-                    for r_num in range(1, REPORTS_PER_ACCOUNT + 1):
-                        if cancel_event.is_set():
-                            async with stats_lock:
-                                stats["cancelled"] = True
-                            break
-
-                        req = build_report_request(
-                            peer,
-                            msg_ids,
-                            reason_key,
-                            report_text,
-                            takedown_mode=takedown_mode,
-                        )
-                        try:
-                            await client.invoke(req)
-                            async with stats_lock:
-                                stats["sent"] += 1
-                        except FloodWait as fw:
-                            async with stats_lock:
-                                stats["flood"] += 1
-                                _record_err(f"FLOOD_WAIT_{fw.value}", 1)
-                            await asyncio.sleep(min(float(fw.value), 12.0))
-                        except RPCError as e:
-                            async with stats_lock:
-                                stats["failed"] += 1
-                                _record_err(str(e.NAME or e.CODE or type(e).__name__), 1)
-
-                        if r_num < REPORTS_PER_ACCOUNT and not cancel_event.is_set():
-                            if LONG_PAUSE_EVERY > 0 and r_num % LONG_PAUSE_EVERY == 0:
-                                await asyncio.sleep(random.uniform(LONG_PAUSE_MIN, LONG_PAUSE_MAX))
-                            else:
-                                await asyncio.sleep(random.uniform(MIN_REPORT_DELAY, MAX_REPORT_DELAY))
-
-                    if not cancel_event.is_set():
-                        await asyncio.sleep(random.uniform(INTER_LINK_MIN_DELAY, INTER_LINK_MAX_DELAY))
-            except Exception as e:
-                async with stats_lock:
-                    stats["failed"] += 1
-                    _record_err(type(e).__name__, 1)
-            finally:
-                try:
-                    if client.is_connected:
-                        await client.stop()
-                except Exception:
-                    pass
+    # Build round-robin queue: 1 report per account per round, paced at 1 every REPORT_INTERVAL_SECONDS
+    queue: list[tuple[int, Client, dict[str, Any]]] = []
+    for _ in range(REPORTS_PER_ACCOUNT):
+        for item in effective_items:
+            for client_idx, client in active_clients:
+                queue.append((client_idx, client, item))
 
     async def progress_updater() -> None:
         while not cancel_event.is_set():
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
             line = (
                 f"{sc('sent')}: {stats['sent']} | "
                 f"{sc('failed')}: {stats['failed']} | "
@@ -317,11 +298,55 @@ async def start_report_batch(
                 pass
 
     updater_task = asyncio.create_task(progress_updater())
-    tasks = [asyncio.create_task(worker(i, acc)) for i, acc in enumerate(sessions, start=1)]
-    await asyncio.gather(*tasks, return_exceptions=True)
-    cancel_event.set()
-    updater_task.cancel()
-    _ACTIVE_BATCHES.pop(batch_id, None)
+    interval = max(0.2, float(REPORT_INTERVAL_SECONDS))
+
+    try:
+        for client_idx, client, item in queue:
+            if cancel_event.is_set():
+                stats["cancelled"] = True
+                break
+
+            tick_start = time.monotonic()
+            chat_info = item.get("chat") or default_chat
+            peer, peer_err = await get_cached_peer(client_idx, client, chat_info)
+            if peer is None:
+                stats["failed"] += 1
+                _record_err(peer_err or "PEER_UNRESOLVED", 1)
+            else:
+                msg_id = item.get("msg_id")
+                msg_ids = [msg_id] if (isinstance(msg_id, int) and not is_peer_only_target(target_type)) else None
+                req = build_report_request(
+                    peer,
+                    msg_ids,
+                    reason_key,
+                    report_text,
+                    target_type=target_type,
+                )
+                try:
+                    await client.invoke(req)
+                    stats["sent"] += 1
+                except FloodWait as fw:
+                    stats["flood"] += 1
+                    _record_err(f"FLOOD_WAIT_{fw.value}", 1)
+                    await asyncio.sleep(min(float(fw.value), 10.0))
+                except RPCError as e:
+                    stats["failed"] += 1
+                    _record_err(str(e.NAME or e.CODE or type(e).__name__), 1)
+
+            elapsed = time.monotonic() - tick_start
+            remain = interval - elapsed
+            if remain > 0 and not cancel_event.is_set():
+                await asyncio.sleep(remain)
+    finally:
+        cancel_event.set()
+        updater_task.cancel()
+        _ACTIVE_BATCHES.pop(batch_id, None)
+        for _, c in active_clients:
+            try:
+                if c.is_connected:
+                    await c.stop()
+            except Exception:
+                pass
 
     state_label = "cancelled" if stats["cancelled"] else "completed"
     err_summary = ""
@@ -329,17 +354,13 @@ async def start_report_batch(
         parts = [f"{k}:{v}" for k, v in stats["err_counts"].items()]
         err_summary = f"\n{q(sc('errors') + ': ' + esc(', '.join(parts)))}"
 
-    sent_n = stats["sent"]
-    failed_n = stats["failed"]
-    flood_n = stats["flood"]
-
     try:
         await status_msg.edit_text(
             f"{q(sc(f'batch {state_label}') + f' ({batch_id})')}\n"
             f"{q(sc('type') + ': ' + esc(mode_label))}\n"
-            f"{q(sc('sent') + f': {sent_n}')}\n"
-            f"{q(sc('failed') + f': {failed_n}')}\n"
-            f"{q(sc('floodwaits') + f': {flood_n}')}"
+            f"{q(sc('sent') + f': {stats[\"sent\"]}')}\n"
+            f"{q(sc('failed') + f': {stats[\"failed\"]}')}\n"
+            f"{q(sc('floodwaits') + f': {stats[\"flood\"]}')}"
             f"{err_summary}"
         )
     except Exception:
