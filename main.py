@@ -184,14 +184,14 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
         ),
         "accounts": (
             f"{q(sc('accounts & logout guide'))}\n"
-            f"{q(sc('tap /accounts to view your saved account buttons'))}\n"
-            f"{q(sc('open an account to view details or logout & remove it'))}\n"
-            f"{q(sc('logged out id is removed from db & report pool'))}"
+            f"{q('tap /accounts to view your saved account buttons'))}\n"
+            f"{q('open an account to view details or logout & remove it'))}\n"
+            f"{q('logged out id is removed from db & report pool'))}"
         ),
         "sudo": (
             f"{q(sc('owner & sudo guide'))}\n"
-            f"{q(sc('owner can view & report with all accounts'))}\n"
-            f"{q(sc('sudo users can only view, logout & report with their own accounts'))}"
+            f"{q('owner can view & report with all accounts'))}\n"
+            f"{q('sudo users can only view, logout & report with their own accounts'))}"
         ),
         "commands": (
             f"{q(sc('all bot commands'))}\n"
@@ -206,6 +206,65 @@ async def _send_help_section(target_msg: Message, section: str, edit: bool = Fal
         except Exception:
             pass
     await target_msg.reply_text(text, reply_markup=help_menu_keyboard())
+
+
+async def _run_update_all(uid: int, status_msg: Message) -> None:
+    sessions = load_sessions(actor_id=uid)
+    if not sessions:
+        await status_msg.edit_text(q(sc("no accounts saved to update.")))
+        return
+
+    updated_list: list[dict] = []
+    ok_count = 0
+    issue_count = 0
+
+    for idx, acc in enumerate(sessions, start=1):
+        client = Client(
+            name=f"upd_{uid}_{idx}_{random.randint(10000, 99999)}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=acc.get("session_string", ""),
+            in_memory=True,
+        )
+        try:
+            await client.start()
+            me = await client.get_me()
+            fresh_session = await client.export_session_string()
+            updated_list.append(
+                {
+                    **acc,
+                    "user_id": me.id,
+                    "first_name": me.first_name,
+                    "username": me.username,
+                    "session_string": fresh_session or acc.get("session_string"),
+                    "status": "active",
+                }
+            )
+            ok_count += 1
+        except FloodWait as e:
+            updated_list.append({**acc, "status": f"flood_{e.value}s"})
+            issue_count += 1
+        except Exception as e:
+            updated_list.append({**acc, "status": f"err_{type(e).__name__}"})
+            issue_count += 1
+        finally:
+            try:
+                if client.is_connected:
+                    await client.stop()
+            except Exception:
+                pass
+
+    replace_all_sessions(updated_list, actor_id=uid)
+    user_accounts_cache.pop(uid, None)
+    try:
+        await status_msg.edit_text(
+            f"{q(sc('update all complete'))}\n"
+            f"{q(sc('total accounts') + f': {len(updated_list)}')}\n"
+            f"{q(sc('updated') + f': {ok_count}')}\n"
+            f"{q(sc('kept with issues') + f': {issue_count}')}"
+        )
+    except Exception:
+        pass
 
 
 @bot.on_message(filters.command("start") & authorized_only)
@@ -372,58 +431,8 @@ async def update_all_cmd(_, message: Message):
     if not sessions:
         await message.reply_text(q(sc("no accounts saved to update.")))
         return
-
     status = await message.reply_text(q(sc("updating accounts") + f"... 0 / {len(sessions)}"))
-    updated_list: list[dict] = []
-    ok_count = 0
-    issue_count = 0
-
-    for idx, acc in enumerate(sessions, start=1):
-        client = Client(
-            name=f"upd_{uid}_{idx}_{random.randint(10000, 99999)}",
-            api_id=API_ID,
-            api_hash=API_HASH,
-            session_string=acc.get("session_string", ""),
-            in_memory=True,
-        )
-        try:
-            await client.start()
-            me = await client.get_me()
-            fresh_session = await client.export_session_string()
-            updated_list.append(
-                {
-                    **acc,
-                    "user_id": me.id,
-                    "first_name": me.first_name,
-                    "username": me.username,
-                    "session_string": fresh_session or acc.get("session_string"),
-                    "status": "active",
-                }
-            )
-            ok_count += 1
-        except FloodWait as e:
-            updated_list.append({**acc, "status": f"flood_{e.value}s"})
-            issue_count += 1
-        except Exception as e:
-            updated_list.append({**acc, "status": f"err_{type(e).__name__}"})
-            issue_count += 1
-        finally:
-            try:
-                if client.is_connected:
-                    await client.stop()
-            except Exception:
-                pass
-
-    replace_all_sessions(updated_list, actor_id=uid)
-    try:
-        await status.edit_text(
-            f"{q(sc('update all complete'))}\n"
-            f"{q(sc('total accounts') + f': {len(updated_list)}')}\n"
-            f"{q(sc('updated') + f': {ok_count}')}\n"
-            f"{q(sc('kept with issues') + f': {issue_count}')}"
-        )
-    except Exception:
-        pass
+    await _run_update_all(uid, status)
 
 
 async def _begin_login(uid: int, reply_target: Message) -> None:
@@ -515,9 +524,14 @@ async def menu_callbacks(_, query: CallbackQuery):
         await _begin_login(uid, query.message)
 
     elif action == "update_all":
-        message = query.message
-        message.from_user = query.from_user
-        await update_all_cmd(bot, message)
+        sessions = load_sessions(actor_id=uid)
+        if not sessions:
+            await query.message.reply_text(q(sc("no accounts saved to update.")))
+            return
+        status = await query.message.reply_text(
+            q(sc("updating accounts") + f"... 0 / {len(sessions)}")
+        )
+        await _run_update_all(uid, status)
 
     elif action == "sudo_list":
         await sudolist_cmd(bot, query.message)
@@ -875,6 +889,11 @@ async def handle_private_text(_, message: Message):
             pending_logins.pop(uid, None)
             await message.reply_text(q(sc("otp error") + f": {esc(e.NAME or e.CODE)}"))
         except Exception as e:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
             pending_logins.pop(uid, None)
             await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
 
@@ -905,6 +924,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
+            user_accounts_cache.pop(uid, None)
             await message.reply_text(
                 f"{q(sc('login successful & saved'))}\n"
                 f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
@@ -925,6 +945,11 @@ async def handle_private_text(_, message: Message):
             pending_logins.pop(uid, None)
             await message.reply_text(q(sc("login failed") + f": {esc(e.NAME or e.CODE)}"))
         except Exception as e:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
             pending_logins.pop(uid, None)
             await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
 
@@ -952,6 +977,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
+            user_accounts_cache.pop(uid, None)
             await message.reply_text(
                 f"{q(sc('2fa login successful & saved'))}\n"
                 f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
