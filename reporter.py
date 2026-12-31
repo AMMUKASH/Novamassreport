@@ -404,7 +404,8 @@ async def start_report_batch(
 
     skipped_summary = ""
     if stats["skipped_issues"]:
-        skipped_summary = f"\n{q(sc('skipped issue accounts') + f': {stats[\"skipped_issues\"]}')}"
+        skipped_n = stats["skipped_issues"]
+        skipped_summary = "\n" + q(sc("skipped issue accounts") + f": {skipped_n}")
 
     sent_n = stats["sent"]
     failed_n = stats["failed"]
