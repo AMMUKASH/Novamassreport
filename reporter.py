@@ -174,6 +174,15 @@ async def _ensure_peer(
             return None, e.NAME or str(e.CODE or "PUBLIC_JOIN_FAILED")
 
 
+def _is_usable_session(acc: dict[str, Any]) -> bool:
+    if not (acc.get("session_string") or "").strip():
+        return False
+    status = str(acc.get("status") or "").lower()
+    if status.startswith("err_") or "auth_key" in status:
+        return False
+    return True
+
+
 async def start_report_batch(
     message: Message,
     target_label: str,
@@ -190,9 +199,10 @@ async def start_report_batch(
         if caller_id is not None
         else (message.from_user.id if message.from_user else None)
     )
-    sessions = load_sessions(actor_id=actor_id)
+    raw_sessions = load_sessions(actor_id=actor_id)
+    sessions = [acc for acc in raw_sessions if _is_usable_session(acc)]
     if not sessions:
-        await message.reply_text(q(sc("no accounts saved for your access. use /login")))
+        await message.reply_text(q(sc("no usable accounts saved for your access. use /login")))
         return
 
     batch_id = uuid.uuid4().hex[:8]
@@ -229,6 +239,7 @@ async def start_report_batch(
         "cancelled": False,
         "err_counts": {},
         "dead_removed": [],
+        "skipped_issues": len(raw_sessions) - len(sessions),
     }
 
     def _record_err(key: str, count: int = 1) -> None:
@@ -237,8 +248,6 @@ async def start_report_batch(
     active_clients: list[tuple[int, dict[str, Any], Client]] = []
     for i, acc in enumerate(sessions, start=1):
         sess = acc.get("session_string") or ""
-        if not sess:
-            continue
         c = Client(
             name=f"rep_{batch_id}_{i}_{random.randint(1000, 9999)}",
             api_id=API_ID,
@@ -287,7 +296,10 @@ async def start_report_batch(
     peer_cache: dict[tuple[int, str], tuple[Any, str | None]] = {}
 
     async def get_cached_peer(client_idx: int, client: Client, chat_info: dict[str, Any] | None):
-        key = (client_idx, str(chat_info))
+        key = (
+            client_idx,
+            f"{(chat_info or {}).get('type')}:{(chat_info or {}).get('username') or (chat_info or {}).get('chat_id') or (chat_info or {}).get('invite_hash')}",
+        )
         if key not in peer_cache:
             peer_cache[key] = await _ensure_peer(client, chat_info, target_type=target_type)
         return peer_cache[key]
@@ -301,6 +313,10 @@ async def start_report_batch(
     async def progress_updater() -> None:
         while not cancel_event.is_set():
             await asyncio.sleep(3.0)
+            top_errs = ""
+            if stats["err_counts"]:
+                top_items = sorted(stats["err_counts"].items(), key=lambda x: -x[1])[:2]
+                top_errs = "\n" + q("errs: " + ", ".join(f"{k}:{v}" for k, v in top_items))
             line = (
                 f"{sc('sent')}: {stats['sent']} | "
                 f"{sc('failed')}: {stats['failed']} | "
@@ -308,7 +324,7 @@ async def start_report_batch(
             )
             try:
                 await status_msg.edit_text(
-                    f"{q(sc('batch running') + f' ({batch_id})')}\n{q(line)}",
+                    f"{q(sc('batch running') + f' ({batch_id})')}\n{q(line)}{top_errs}",
                     reply_markup=cancel_kb,
                 )
             except Exception:
@@ -343,15 +359,20 @@ async def start_report_batch(
                     target_type=target_type,
                 )
                 try:
-                    await client.invoke(req)
-                    stats["sent"] += 1
+                    res = await client.invoke(req)
+                    if res is False:
+                        stats["failed"] += 1
+                        _record_err("INVOKE_RETURNED_FALSE", 1)
+                    else:
+                        stats["sent"] += 1
                 except FloodWait as fw:
                     stats["flood"] += 1
                     _record_err(f"FLOOD_WAIT_{fw.value}", 1)
                     await asyncio.sleep(min(float(fw.value), 10.0))
                 except RPCError as e:
                     stats["failed"] += 1
-                    _record_err(str(e.NAME or e.CODE or type(e).__name__), 1)
+                    code_prefix = f"{e.CODE}_" if getattr(e, "CODE", None) else ""
+                    _record_err(f"{code_prefix}{e.NAME or type(e).__name__}", 1)
 
             if idx_step < len(queue) - 1 and not cancel_event.is_set():
                 elapsed = time.monotonic() - tick_start
@@ -381,6 +402,10 @@ async def start_report_batch(
     if stats["dead_removed"]:
         dead_summary = f"\n{q(sc('removed dead sessions') + ': ' + esc(', '.join(stats['dead_removed'])))}"
 
+    skipped_summary = ""
+    if stats["skipped_issues"]:
+        skipped_summary = f"\n{q(sc('skipped issue accounts') + f': {stats[\"skipped_issues\"]}')}"
+
     sent_n = stats["sent"]
     failed_n = stats["failed"]
     flood_n = stats["flood"]
@@ -392,6 +417,7 @@ async def start_report_batch(
             f"{q(sc('sent') + f': {sent_n}')}\n"
             f"{q(sc('failed') + f': {failed_n}')}\n"
             f"{q(sc('floodwaits') + f': {flood_n}')}"
+            f"{skipped_summary}"
             f"{err_summary}"
             f"{dead_summary}"
         )
