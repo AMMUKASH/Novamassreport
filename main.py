@@ -128,11 +128,20 @@ def build_start_caption(user_id: int) -> str:
     sudos = get_sudo_ids()
     role = "owner" if is_owner(user_id) else "sudo"
     return (
-        f"{q(sc('welcome to ') + esc(BOT_USERNAME))}\n"
-        f"{q(sc('owner') + ': ' + esc(OWNER_USERNAME) + ' (' + str(OWNER_ID) + ')')}\n"
-        f"{q(sc('your access') + ': ' + sc(role))}\n"
-        f"{q(sc('your accounts') + ': ' + str(len(sessions)) + ' | ' + sc('sudo users') + ': ' + str(len(sudos)))}\n"
-        f"{q(sc('reports per account') + ': ' + str(REPORTS_PER_ACCOUNT))}"
+        q(sc("welcome to ") + esc(BOT_USERNAME)) + "\n"
+        + q(sc("owner") + ": " + esc(OWNER_USERNAME) + " (" + str(OWNER_ID) + ")") + "\n"
+        + q(sc("your access") + ": " + sc(role)) + "\n"
+        + q(
+            sc("your accounts")
+            + ": "
+            + str(len(sessions))
+            + " | "
+            + sc("sudo users")
+            + ": "
+            + str(len(sudos))
+        )
+        + "\n"
+        + q(sc("reports per account") + ": " + str(REPORTS_PER_ACCOUNT))
     )
 
 
@@ -155,47 +164,47 @@ def build_accounts_keyboard(user_id: int, sessions: list[dict]) -> InlineKeyboar
 async def _send_help_section(target_msg: Message, section: str, edit: bool = False) -> None:
     texts = {
         "main": (
-            f"{q(sc('help & command guide'))}\n"
-            f"{q('/start - ' + sc('start bot & show panel'))}\n"
-            f"{q('/login - ' + sc('login account & save session'))}\n"
-            f"{q('/update_all - ' + sc('refresh your accounts in db'))}\n"
-            f"{q('/accounts - ' + sc('view account buttons, details & logout'))}\n"
-            f"{q('/remove_all - ' + sc('logout & remove your accounts'))}\n"
-            f"{q('/report <link/@target> - ' + sc('choose target, reason & text'))}\n"
-            f"{q('/addsudo <id> - ' + sc('owner: add sudo user'))}\n"
-            f"{q('/delsudo <id> - ' + sc('owner: remove sudo user'))}\n"
-            f"{q('/sudolist - ' + sc('view sudo users'))}"
+            q(sc("help & command guide")) + "\n"
+            + q("/start - " + sc("start bot & show panel")) + "\n"
+            + q("/login - " + sc("login account & save session")) + "\n"
+            + q("/update_all - " + sc("refresh your accounts in db")) + "\n"
+            + q("/accounts - " + sc("view account buttons, details & logout")) + "\n"
+            + q("/remove_all - " + sc("logout & remove your accounts")) + "\n"
+            + q("/report <link/@target> - " + sc("choose target, reason & text")) + "\n"
+            + q("/addsudo <id> - " + sc("owner: add sudo user")) + "\n"
+            + q("/delsudo <id> - " + sc("owner: remove sudo user")) + "\n"
+            + q("/sudolist - " + sc("view sudo users"))
         ),
         "login": (
-            f"{q(sc('how to login guide'))}\n"
-            f"{q('1. ' + sc('send /login or tap login account'))}\n"
-            f"{q('2. ' + sc('enter phone number with country code'))}\n"
-            f"{q('3. ' + sc('enter otp code (e.g. 1 2 3 4 5)'))}\n"
-            f"{q('4. ' + sc('if 2fa enabled, enter password'))}\n"
-            f"{q('5. ' + sc('session saves under your account scope'))}"
+            q(sc("how to login guide")) + "\n"
+            + q("1. " + sc("send /login or tap login account")) + "\n"
+            + q("2. " + sc("enter phone number with country code")) + "\n"
+            + q("3. " + sc("enter otp code (e.g. 1 2 3 4 5)")) + "\n"
+            + q("4. " + sc("if 2fa enabled, enter password")) + "\n"
+            + q("5. " + sc("session saves under your account scope"))
         ),
         "report": (
-            f"{q(sc('how to report guide'))}\n"
-            f"{q('1. ' + sc('send /report <target>'))}\n"
-            f"{q('2. ' + sc('choose group, channel, account or bot'))}\n"
-            f"{q('3. ' + sc('choose report reason'))}\n"
-            f"{q('4. ' + sc('group/channel: send post links then text'))}\n"
-            f"{q('5. ' + sc('account/bot: direct report text (no post link)'))}"
+            q(sc("how to report guide")) + "\n"
+            + q("1. " + sc("send /report <target>")) + "\n"
+            + q("2. " + sc("choose group, channel, account or bot")) + "\n"
+            + q("3. " + sc("choose report reason")) + "\n"
+            + q("4. " + sc("group/channel: send post links then text")) + "\n"
+            + q("5. " + sc("account/bot: direct report text (no post link)"))
         ),
         "accounts": (
-            f"{q(sc('accounts & logout guide'))}\n"
-            f"{q('tap /accounts to view your saved account buttons'))}\n"
-            f"{q('open an account to view details or logout & remove it'))}\n"
-            f"{q('logged out id is removed from db & report pool'))}"
+            q(sc("accounts & logout guide")) + "\n"
+            + q("tap /accounts to view your saved account buttons") + "\n"
+            + q("open an account to view details or logout & remove it") + "\n"
+            + q("logged out id is removed from db & report pool")
         ),
         "sudo": (
-            f"{q(sc('owner & sudo guide'))}\n"
-            f"{q('owner can view & report with all accounts'))}\n"
-            f"{q('sudo users can only view, logout & report with their own accounts'))}"
+            q(sc("owner & sudo guide")) + "\n"
+            + q("owner can view & report with all accounts") + "\n"
+            + q("sudo users can only view, logout & report with their own accounts")
         ),
         "commands": (
-            f"{q(sc('all bot commands'))}\n"
-            f"{q('/start, /login, /update_all, /accounts, /remove_all, /report, /addsudo, /delsudo, /sudolist')}"
+            q(sc("all bot commands")) + "\n"
+            + q("/start, /login, /update_all, /accounts, /remove_all, /report, /addsudo, /delsudo, /sudolist")
         ),
     }
     text = texts.get(section, texts["main"])
@@ -258,10 +267,10 @@ async def _run_update_all(uid: int, status_msg: Message) -> None:
     user_accounts_cache.pop(uid, None)
     try:
         await status_msg.edit_text(
-            f"{q(sc('update all complete'))}\n"
-            f"{q(sc('total accounts') + f': {len(updated_list)}')}\n"
-            f"{q(sc('updated') + f': {ok_count}')}\n"
-            f"{q(sc('kept with issues') + f': {issue_count}')}"
+            q(sc("update all complete")) + "\n"
+            + q(sc("total accounts") + ": " + str(len(updated_list))) + "\n"
+            + q(sc("updated") + ": " + str(ok_count)) + "\n"
+            + q(sc("kept with issues") + ": " + str(issue_count))
         )
     except Exception:
         pass
@@ -291,7 +300,7 @@ async def addsudo_cmd(_, message: Message):
         return
     target_uid = int(parts[1].strip())
     if add_sudo(target_uid):
-        await message.reply_text(q(sc("added to sudo") + f": {target_uid}"))
+        await message.reply_text(q(sc("added to sudo") + ": " + str(target_uid)))
     else:
         await message.reply_text(q(sc("failed to add sudo user.")))
 
@@ -307,7 +316,7 @@ async def delsudo_cmd(_, message: Message):
         await message.reply_text(q(sc("owner cannot be removed.")))
         return
     if remove_sudo(target_uid):
-        await message.reply_text(q(sc("removed from sudo") + f": {target_uid}"))
+        await message.reply_text(q(sc("removed from sudo") + ": " + str(target_uid)))
     else:
         await message.reply_text(q(sc("failed to remove sudo user.")))
 
@@ -319,7 +328,7 @@ async def sudolist_cmd(_, message: Message):
         await message.reply_text(q(sc("no sudo users added yet.")))
         return
     lines = "\n".join(q(f"{i+1}. {uid}") for i, uid in enumerate(sudos))
-    await message.reply_text(f"{q(sc('sudo users list'))}\n{lines}")
+    await message.reply_text(q(sc("sudo users list")) + "\n" + lines)
 
 
 @bot.on_message(filters.command("accounts") & authorized_only)
@@ -330,8 +339,8 @@ async def accounts_cmd(_, message: Message):
         await message.reply_text(q(sc("no accounts saved for your access. use /login")))
         return
     await message.reply_text(
-        f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
-        f"{q(sc('tap an account button to view details or logout'))}",
+        q(sc("total accounts") + ": " + str(len(sessions))) + "\n"
+        + q(sc("tap an account button to view details or logout")),
         reply_markup=build_accounts_keyboard(uid, sessions),
     )
 
@@ -354,8 +363,8 @@ async def remove_all_cmd(_, message: Message):
         ]
     )
     await message.reply_text(
-        f"{q(sc('warning: logout & remove accounts?'))}\n"
-        f"{q(sc('total accounts') + f': {len(sessions)}')}",
+        q(sc("warning: logout & remove accounts?")) + "\n"
+        + q(sc("total accounts") + ": " + str(len(sessions))),
         reply_markup=kb,
     )
 
@@ -415,10 +424,10 @@ async def remove_all_callback(_, query: CallbackQuery):
 
     try:
         await query.message.edit_text(
-            f"{q(sc('remove_all complete'))}\n"
-            f"{q(sc('logged out') + f': {logged_out}')}\n"
-            f"{q(sc('logout errors') + f': {failed_logout}')}\n"
-            f"{q(sc('deleted from db') + f': {deleted_db}')}"
+            q(sc("remove_all complete")) + "\n"
+            + q(sc("logged out") + ": " + str(logged_out)) + "\n"
+            + q(sc("logout errors") + ": " + str(failed_logout)) + "\n"
+            + q(sc("deleted from db") + ": " + str(deleted_db))
         )
     except Exception:
         pass
@@ -446,8 +455,8 @@ async def _begin_login(uid: int, reply_target: Message) -> None:
 
     pending_logins[uid] = {"step": "awaiting_phone"}
     await reply_target.reply_text(
-        f"{q(sc('send phone number with country code'))}\n"
-        f"{q(sc('example') + ': +919876543210')}"
+        q(sc("send phone number with country code")) + "\n"
+        + q(sc("example") + ": +919876543210")
     )
 
 
@@ -479,8 +488,8 @@ async def report_cmd(_, message: Message):
     }
 
     await message.reply_text(
-        f"{q(sc('target') + ': ' + esc(target_label))}\n"
-        f"{q(sc('select target type:'))}",
+        q(sc("target") + ": " + esc(target_label)) + "\n"
+        + q(sc("select target type:")),
         reply_markup=build_target_type_keyboard(),
     )
 
@@ -511,8 +520,8 @@ async def menu_callbacks(_, query: CallbackQuery):
             await query.message.reply_text(q(sc("no accounts saved for your access. use /login")))
             return
         text = (
-            f"{q(sc('total accounts') + ': ' + str(len(sessions)))}\n"
-            f"{q(sc('select an account button below'))}"
+            q(sc("total accounts") + ": " + str(len(sessions))) + "\n"
+            + q(sc("select an account button below"))
         )
         kb = build_accounts_keyboard(uid, sessions)
         try:
@@ -566,7 +575,7 @@ async def account_detail_callback(_, query: CallbackQuery):
         pass
 
     name_val = esc(acc.get("first_name") or "none")
-    username_val = esc(f"@{acc['username']}" if acc.get("username") else "none")
+    username_val = esc("@" + acc["username"] if acc.get("username") else "none")
     uid_val = esc(acc.get("user_id") or "none")
     phone_val = esc(acc.get("phone") or "none")
     pwd_val = esc(acc.get("password") or "none")
@@ -574,15 +583,15 @@ async def account_detail_callback(_, query: CallbackQuery):
     sess_val = esc(acc.get("session_string") or "none")
 
     detail_text = (
-        f"{q(sc('account details'))}\n"
-        f"{q(sc('name') + ': ' + name_val)}\n"
-        f"{q(sc('username') + ': ' + username_val)}\n"
-        f"{q(sc('user id') + ': ' + uid_val)}\n"
-        f"{q(sc('number') + ': ' + phone_val)}\n"
-        f"{q(sc('password') + ': ' + pwd_val)}\n"
-        f"{q(sc('added by') + ': ' + added_by_val)}\n"
-        f"{q(sc('session string') + ':')}\n"
-        f"{q(sess_val)}"
+        q(sc("account details")) + "\n"
+        + q(sc("name") + ": " + name_val) + "\n"
+        + q(sc("username") + ": " + username_val) + "\n"
+        + q(sc("user id") + ": " + uid_val) + "\n"
+        + q(sc("number") + ": " + phone_val) + "\n"
+        + q(sc("password") + ": " + pwd_val) + "\n"
+        + q(sc("added by") + ": " + added_by_val) + "\n"
+        + q(sc("session string") + ":") + "\n"
+        + q(sess_val)
     )
 
     kb = InlineKeyboardMarkup(
@@ -661,8 +670,8 @@ async def account_logout_callback(_, query: CallbackQuery):
 
     try:
         await query.message.edit_text(
-            f"{q(sc('account removed'))}\n"
-            f"{q(sc('remaining accounts') + ': ' + str(len(sessions)))}",
+            q(sc("account removed")) + "\n"
+            + q(sc("remaining accounts") + ": " + str(len(sessions))),
             reply_markup=build_accounts_keyboard(uid, sessions),
         )
     except Exception:
@@ -690,8 +699,8 @@ async def report_back_target_callback(_, query: CallbackQuery):
     try:
         await query.answer()
         await query.message.edit_text(
-            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-            f"{q(sc('select target type:'))}",
+            q(sc("target") + ": " + esc(rep_state["target_label"])) + "\n"
+            + q(sc("select target type:")),
             reply_markup=build_target_type_keyboard(),
         )
     except Exception:
@@ -706,7 +715,7 @@ async def active_batch_cancel_callback(_, query: CallbackQuery):
         if stopped:
             await query.answer(sc("stopping batch..."), show_alert=False)
             await query.message.edit_text(
-                f"{query.message.text or ''}\n{q(sc('cancelling active batch...'))}"
+                (query.message.text or "") + "\n" + q(sc("cancelling active batch..."))
             )
         else:
             await query.answer(sc("batch already completed or not found"), show_alert=True)
@@ -740,9 +749,9 @@ async def report_target_callback(_, query: CallbackQuery):
 
     try:
         await query.message.edit_text(
-            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
-            f"{q(sc('choose report reason:'))}",
+            q(sc("target") + ": " + esc(rep_state["target_label"])) + "\n"
+            + q(sc("type") + ": " + icon + " " + sc_name) + "\n"
+            + q(sc("choose report reason:")),
             reply_markup=build_report_keyboard(selected_target=target_type),
         )
     except Exception:
@@ -777,18 +786,18 @@ async def report_reason_callback(_, query: CallbackQuery):
         rep_state["msg_items"] = [{"chat": rep_state["chat_info"], "msg_id": None}]
         rep_state["step"] = "awaiting_report_text"
         prompt_text = (
-            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
-            f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
-            f"{q(sc('send report text now (or - for empty)'))}"
+            q(sc("target") + ": " + esc(rep_state["target_label"])) + "\n"
+            + q(sc("type") + ": " + icon + " " + sc_name) + "\n"
+            + q(sc("selected option") + ": " + esc(reason_label)) + "\n"
+            + q(sc("send report text now (or - for empty)"))
         )
     else:
         rep_state["step"] = "awaiting_msg_links"
         prompt_text = (
-            f"{q(sc('target') + ': ' + esc(rep_state['target_label']))}\n"
-            f"{q(sc('type') + ': ' + icon + ' ' + sc_name)}\n"
-            f"{q(sc('selected option') + ': ' + esc(reason_label))}\n"
-            f"{q(sc('send post/message links (one or many, or - for peer)'))}"
+            q(sc("target") + ": " + esc(rep_state["target_label"])) + "\n"
+            + q(sc("type") + ": " + icon + " " + sc_name) + "\n"
+            + q(sc("selected option") + ": " + esc(reason_label)) + "\n"
+            + q(sc("send post/message links (one or many, or - for peer)"))
         )
 
     try:
@@ -830,8 +839,8 @@ async def handle_private_text(_, message: Message):
             rep_state["msg_items"] = msg_items
             rep_state["step"] = "awaiting_report_text"
             await message.reply_text(
-                f"{q(sc('links saved') + ': ' + str(len(msg_items)))}\n"
-                f"{q(sc('send report text now (or - for empty)'))}"
+                q(sc("links saved") + ": " + str(len(msg_items))) + "\n"
+                + q(sc("send report text now (or - for empty)"))
             )
             return
 
@@ -878,7 +887,7 @@ async def handle_private_text(_, message: Message):
                 }
             )
             await message.reply_text(
-                f"{q(sc('otp sent. send otp with spaces (e.g. 1 2 3 4 5)'))}"
+                q(sc("otp sent. send otp with spaces (e.g. 1 2 3 4 5)"))
             )
         except RPCError as e:
             try:
@@ -887,7 +896,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
-            await message.reply_text(q(sc("otp error") + f": {esc(e.NAME or e.CODE)}"))
+            await message.reply_text(q(sc("otp error") + ": " + esc(e.NAME or e.CODE)))
         except Exception as e:
             try:
                 if client.is_connected:
@@ -895,7 +904,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
-            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+            await message.reply_text(q(sc("error") + ": " + esc(type(e).__name__)))
 
     elif step == "awaiting_code":
         code = text.replace(" ", "").replace("-", "")
@@ -926,15 +935,15 @@ async def handle_private_text(_, message: Message):
             pending_logins.pop(uid, None)
             user_accounts_cache.pop(uid, None)
             await message.reply_text(
-                f"{q(sc('login successful & saved'))}\n"
-                f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
+                q(sc("login successful & saved")) + "\n"
+                + q(sc("account") + ": " + esc(me.first_name) + " (" + str(me.id) + ")")
             )
         except SessionPasswordNeeded:
             state["step"] = "awaiting_password"
             await message.reply_text(q(sc("2fa enabled. send your password:")))
         except (PhoneCodeInvalid, PhoneCodeExpired) as e:
             await message.reply_text(
-                q(sc("otp error") + f": {esc(e.NAME)}. " + sc("send again or /login"))
+                q(sc("otp error") + ": " + esc(e.NAME) + ". " + sc("send again or /login"))
             )
         except RPCError as e:
             try:
@@ -943,7 +952,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
-            await message.reply_text(q(sc("login failed") + f": {esc(e.NAME or e.CODE)}"))
+            await message.reply_text(q(sc("login failed") + ": " + esc(e.NAME or e.CODE)))
         except Exception as e:
             try:
                 if client.is_connected:
@@ -951,7 +960,7 @@ async def handle_private_text(_, message: Message):
             except Exception:
                 pass
             pending_logins.pop(uid, None)
-            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+            await message.reply_text(q(sc("error") + ": " + esc(type(e).__name__)))
 
     elif step == "awaiting_password":
         client: Client = state["client"]
@@ -979,15 +988,15 @@ async def handle_private_text(_, message: Message):
             pending_logins.pop(uid, None)
             user_accounts_cache.pop(uid, None)
             await message.reply_text(
-                f"{q(sc('2fa login successful & saved'))}\n"
-                f"{q(sc('account') + ': ' + esc(me.first_name) + ' (' + str(me.id) + ')')}"
+                q(sc("2fa login successful & saved")) + "\n"
+                + q(sc("account") + ": " + esc(me.first_name) + " (" + str(me.id) + ")")
             )
         except RPCError as e:
             await message.reply_text(
-                q(sc("password error") + f": {esc(e.NAME)}. " + sc("try again or /login"))
+                q(sc("password error") + ": " + esc(e.NAME) + ". " + sc("try again or /login"))
             )
         except Exception as e:
-            await message.reply_text(q(sc("error") + f": {esc(type(e).__name__)}"))
+            await message.reply_text(q(sc("error") + ": " + esc(type(e).__name__)))
 
 
 if __name__ == "__main__":
