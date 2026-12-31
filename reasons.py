@@ -88,13 +88,14 @@ def build_report_request(
 ):
     msg_text = format_target_message(message_text, target_type)
     reason_tl = build_report_reason_tl(reason_key)
+    clean_msg_ids = list(dict.fromkeys(msg_ids)) if msg_ids else None
 
-    if msg_ids and not is_peer_only_target(target_type):
+    if clean_msg_ids and not is_peer_only_target(target_type):
         if option_bytes:
             try:
                 return functions.messages.Report(
                     peer=peer,
-                    id=msg_ids,
+                    id=clean_msg_ids,
                     option=option_bytes,
                     message=msg_text,
                 )
@@ -105,7 +106,7 @@ def build_report_request(
             try:
                 return functions.messages.Report(
                     peer=peer,
-                    id=msg_ids,
+                    id=clean_msg_ids,
                     reason=reason_tl,
                     message=msg_text,
                 )
@@ -114,7 +115,7 @@ def build_report_request(
 
         return functions.messages.Report(
             peer=peer,
-            id=msg_ids,
+            id=clean_msg_ids,
             message=msg_text,
         )
 
